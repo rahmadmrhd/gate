@@ -102,6 +102,8 @@ Tugasnya:
   token_used_at IS NULL`), `revoked_at`. Waktu disimpan sebagai UTC unix detik.
 - `sessions`: `id` (acak, hanya hash disimpan), `link_id`, `expires_at`.
 - `project_ports`: `project` (unik), `port` (unik); port tetap per project (lihat "Port tetap per project").
+- `project_listen_ports`: `project` (kunci), `port` (tidak unik); port listen terakhir yang sah dan BEDA dari
+  port tetap, dicatat saat app mengabaikan env `PORT` (lihat "Putaran perbaikan 2", butir 1).
 - Token adalah string acak, **bukan** HMAC, karena pencabutan butuh database.
 
 ### Aturan akses
@@ -222,13 +224,77 @@ Tugasnya:
     kunci rate limit IPv6 memakai /64. Config ketat: `DisallowUnknownFields`, `listen` wajib
     `127.0.0.1:<port>`, hash/secret divalidasi, blocklist pengguna digabung dengan bawaan.
   - Host berakhiran `-dev.<domain>` yang port-nya tidak sah dijawab 401 seragam; `/_auth` menolak
-    parameter `t` berbentuk token (43 karakter) walau cookie valid; SSE log memeriksa sesi tiap baris
-    dan dibatasi 16 stream. Host `0-dev` tidak cocok regex nginx dan jatuh ke blok gate (404).
-  - nginx: `Cache-Control: no-store` + `Cloudflare-CDN-Cache-Control`, cookie `gate_s` dibuang sebelum
-    diteruskan ke app dev, `error_log` level `crit` di blok dev (token tidak bocor ke log), realip di
-    `deploy/cloudflare-realip.conf`. Cache Rule Bypass di Cloudflare wajib (lihat INSTALL).
+    parameter `t` yang dikenal sebagai token Gate (lihat "Putaran perbaikan 2", butir 8) walau cookie
+    valid; SSE log memeriksa sesi tiap baris dan dibatasi 16 stream. Host `0-dev` tidak cocok regex
+    nginx, jadi ditangkap blok catch-all (koneksi ditutup, `return 444`); sebelum catch-all dipasang ia
+    jatuh ke blok gate (404 dari Gate).
+  - nginx (diperjelas di putaran perbaikan 2): `Cache-Control: no-store` hanya dipasang di blok port 80
+    (redirect yang membawa `?t=`). Blok host dev memakai `Cloudflare-CDN-Cache-Control: no-store`
+    (header CDN, `Cache-Control` milik app tidak disentuh). Cookie `gate_s` dibuang dari header Cookie
+    yang diteruskan ke app dev, tetapi HANYA kemunculan pertama; karena browser bisa mengirim lebih dari
+    satu `gate_s`, Go menolak (401) request yang membawa lebih dari satu cookie akses. `error_log` level
+    `crit` di blok dev dan gate (token tidak bocor ke log), realip di `deploy/cloudflare-realip.conf`.
+    Cache Rule Bypass di Cloudflare wajib (lihat INSTALL).
   - Batasan diketahui: websocket yang sudah terbuka tetap hidup setelah link dicabut.
-- **Uji nyata alur nginx + gate:** `scripts/e2e-nginx.sh` (tanpa TLS, tanpa websocket).
+- **Uji nyata alur nginx + gate:** `scripts/e2e-nginx.sh` (tanpa TLS, tanpa websocket). Berjalan di CI
+  (job `e2e`, masuk syarat job `ok`); tidak ada lagi flag `E2E_STRICT`.
+
+#### Putaran perbaikan 2 (2026-12-18; keputusan implementer atas temuan review yang dikonfirmasi dua reviewer, bukan dari pemilik)
+
+1. **"Cabut semua akses" tepat sasaran.** App boleh mengabaikan env `PORT` dan listen di port lain, dan
+   link dibuat untuk port listen itu. Runner mencatat port listen sah terakhir yang BEDA dari port tetap
+   ke `project_listen_ports` (hanya saat berubah). Saat project stopped/exited, `/api/folders` mengirim
+   `ports` = port tetap + port listen terakhir (tanpa duplikat) dan UI mencabut semuanya; saat
+   running/starting/blocked `ports` hanya port yang sedang dipakai. Tetap per-port, bukan per-folder:
+   hanya port milik project itu yang dicabut. Nilai lama tidak dihapus saat app kembali ke port tetap,
+   supaya link di port lama tetap bisa dicabut.
+2. **PGID tidak didaur ulang diam-diam.** `pgid` dinolkan segera setelah proses induk selesai bila grup
+   kosong; bila anggota yatim masih hidup, goroutine pemantau memeriksa tiap 500 ms sampai grup kosong.
+   Stop/StopAll tidak pernah menyinyal grup asing.
+3. **Scan tidak basi.** `discover.Scan` hanya mengembalikan hasil pemindaian yang DIMULAI setelah
+   panggilan: bila ada pemindaian berjalan, pemanggil ikut pemindaian berikutnya (dibagi dengan pemanggil
+   lain yang datang sebelum ia mulai). Restart tidak lagi mendapat `ErrPortInUse` palsu.
+4. **Pipa log ditutup sekali.** Saat project exited, runner menunggu sisa log paling lama 1 detik SEKALI
+   lalu menutup ujung baca pipa; poll berikutnya tidak menunggu lagi (proses yang lepas grup lewat
+   `setsid` tapi masih memegang stdout tidak memperlambat status).
+5. **Shutdown tidak bisa disusul Start.** `StopAll` menandai runner `closed` di bawah kunci Start;
+   Start/Restart sesudahnya mengembalikan `ErrClosed` (HTTP 503).
+6. **Body besar tanpa akses tidak menyentuh disk.** Diuji di nginx 1.28: tanpa penjaga, POST besar tanpa
+   cookie ditulis penuh ke file sementara sebelum 401 (`client_max_body_size` kecil di `@exchange` dan
+   `proxy_pass_request_body off` tidak mencegahnya). Perbaikan: `@exchange` membalas `401` polos untuk
+   method selain GET/HEAD lewat `return` (fase rewrite, sebelum body dibaca); `limit_conn` 200 per IP di
+   blok host dev. Diuji di `scripts/e2e-nginx.sh` lewat `/proc/<worker>/fd` (dengan kontrol positif).
+7. **Cookie `gate_s` ganda.** Komentar nginx dibetulkan (browser BISA mengirim lebih dari satu). Go
+   menolak (401) di `/_auth` dan `/exchange` bila header Cookie mentah memuat lebih dari satu cookie
+   bernama access cookie. Nama cookie TIDAK diganti (rename `__Host-` menunggu keputusan pemilik).
+8. **Parameter `t` milik app diteruskan.** `t` dianggap token Gate hanya bila berbentuk token (43 karakter
+   base64url) DAN hash-nya ada di tabel `links` (apa pun statusnya: aktif, dicabut, kedaluwarsa,
+   terpakai). Selain itu diteruskan apa adanya ke app (tanpa dipaksa ke `@exchange` dan tanpa redirect).
+   Bila ada beberapa `t`, yang dipilih untuk ditukar adalah `t` pertama yang token Gate; semua `t` dibuang
+   dari URL tujuan redirect.
+9. **Langkah TOTP tersimpan yang tidak masuk akal diabaikan.** Saat dimuat dari store, nilai lebih dari
+   langkah sekarang + 1 diabaikan (dianggap -1, `slog.Warn`) supaya lompatan jam VPS tidak mengunci
+   pemilik. Catatan pemulihan ada di `docs/INSTALL.md`.
+10. **Validasi config lebih ketat.** `config.Load` menolak data sisa setelah objek JSON; `totp_secret`
+    minimal 10 byte (80 bit; 16 karakter base32); hash PHC dibaca ketat (tanpa sisa karakter, salt >= 8
+    byte, hash >= 16 byte); `owner_cookie`/`access_cookie` harus token RFC 6265; `domain`/`gate_host`
+    harus hostname murni (tanpa skema, slash, port).
+11. **E2E wajib di CI.** Guard `E2E_STRICT` dihapus; job `e2e` di CI memasang nginx + python3 dan
+    menjalankan skrip.
+12. **CSRF lintas situs ditolak.** Semua rute `owner()` (semua method) membalas 403 bila header
+    `Sec-Fetch-Site` ada dan bukan `same-origin`/`none`. Klien tanpa header tetap lolos.
+13. **Catch-all `default_server` wajib** (443 dan 80, IPv4 dan IPv6 berpasangan) dan site default bawaan
+    Debian/Ubuntu dihapus (bagian tersendiri di `docs/INSTALL.md`). Blok gate memakai format log tanpa
+    query dan `error_log` `crit`. Akibatnya host `0-dev` (tak cocok regex) ditutup koneksinya (444), bukan
+    404 dari Gate; `99999-dev` tetap cocok regex dan dijawab 401 oleh Gate.
+14. **Slot argon2 terpisah.** `CheckPassword` (pemilik yang sudah login) punya slot sendiri (1), terpisah
+    dari slot Login publik (2), supaya banjir login tidak memblokir pemilik.
+15. **Dokumen** disesuaikan (bagian ini, bagian nginx di atas, `docs/INSTALL.md`, `docs/e2e-checklist.md`).
+
+**Masih terbuka (menunggu keputusan pemilik; sengaja tidak dikerjakan):** (a) port tetap yang
+terblokir tetapi sedang dipakai proses lain tetap `ErrPortInUse` (tes
+`TestStickyPortNotAllowedButInUseStaysErrPortInUse` dibiarkan); (b) batas 20 sesi per link; (c) mengganti
+nama cookie akses ke `__Host-`.
 
 ### Keamanan (poin yang wajib dipenuhi)
 

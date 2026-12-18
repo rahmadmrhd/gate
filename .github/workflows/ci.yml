@@ -63,14 +63,32 @@ jobs:
       - name: go test (shard ${{ matrix.shard.id }})
         run: go test -race -shuffle=on -count=1 ${{ matrix.shard.pkgs }}
 
-  # Satu check tetap untuk branch protection; gagal bila plan, lint, atau shard mana pun gagal.
+  # Uji nyata alur nginx + gate (tanpa TLS dan websocket). nginx dipasang dari apt tetapi layanannya
+  # dihentikan: skrip menjalankan nginx sendiri di port tinggi dan folder sementara tanpa root.
+  e2e:
+    name: Uji e2e nginx
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Pasang nginx dan python3
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y nginx python3
+          sudo systemctl stop nginx
+      - run: bash scripts/e2e-nginx.sh
+
+  # Satu check tetap untuk branch protection; gagal bila plan, lint, e2e, atau shard mana pun gagal.
   ok:
     name: CI lulus
     if: always()
-    needs: [plan, lint, test]
+    needs: [plan, lint, test, e2e]
     runs-on: ubuntu-latest
     steps:
       - run: |
           if [ "${{ needs.plan.result }}" != "success" ]; then exit 1; fi
           if [ "${{ needs.lint.result }}" != "success" ]; then exit 1; fi
+          if [ "${{ needs.e2e.result }}" != "success" ]; then exit 1; fi
           case "${{ needs.test.result }}" in success|skipped) ;; *) exit 1 ;; esac

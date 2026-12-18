@@ -11,6 +11,11 @@ log_format devgate_no_query '$remote_addr - [$time_local] '
                             '"$request_method $uri $server_protocol" $status $body_bytes_sent '
                             'host=$host "$http_user_agent"';
 
+# Batas koneksi/request serentak per IP klien untuk host dev (dipakai di blok host dev).
+# Murah, dan menahan satu IP yang membuka ribuan koneksi ke host dev. HTTP/2 menghitung
+# tiap stream; websocket HMR memakai satu per tab. Naikkan bila 429 muncul pada pemakaian wajar.
+limit_conn_zone $binary_remote_addr zone=devgate_perip:10m;
+
 # Pemetaan header Connection untuk mendukung HTTP biasa sekaligus upgrade WebSocket (HMR, dll.).
 map $http_upgrade $devgate_connection_upgrade {
     default upgrade;
@@ -25,8 +30,11 @@ map $http_upgrade $devgate_connection_upgrade {
 # /etc/devgate/config.json. Bila nilainya diubah, ganti `gate_s` di tiga baris regex ini.
 # Kasus: hanya gate_s -> kosong (header Cookie tidak dikirim); di awal; di tengah atau
 # di akhir. Pemisah `; ` antar cookie lain dipertahankan. Nama mirip (`mygate_s`,
-# `gate_s_x`) tidak ikut terhapus. Batasan: hanya kemunculan pertama yang dibuang
-# (browser tidak pernah mengirim dua `gate_s` untuk host yang sama).
+# `gate_s_x`) tidak ikut terhapus. Batasan: hanya kemunculan PERTAMA yang dibuang, dan
+# browser BISA mengirim lebih dari satu `gate_s` (mis. cookie ber-Domain induk yang
+# ditanam situs saudara). Karena itu auth service Gate menolak (401) setiap request yang
+# membawa lebih dari satu cookie akses, jadi request seperti itu tidak pernah diteruskan
+# ke app dev dan kemunculan kedua tidak bisa bocor.
 map $http_cookie $devgate_upstream_cookie {
     default                                          $http_cookie;
     "~^gate_s=[^;]*$"                                "";
@@ -75,7 +83,10 @@ server {
     ssl_certificate     /etc/ssl/cloudflare/domainmu.com.pem;
     ssl_certificate_key /etc/ssl/cloudflare/domainmu.com.key;
 
-    access_log /var/log/nginx/devgate-gate.access.log;
+    # Format tanpa query juga di blok gate: bila ada klien yang membawa `?t=TOKEN` ke host ini,
+    # token tidak tercatat. error_log dibatasi `crit` karena baris galat nginx memuat query asli.
+    access_log /var/log/nginx/devgate-gate.access.log devgate_no_query;
+    error_log  /var/log/nginx/devgate-gate.error.log crit;
 
     # Stream log project lewat SSE (Server-Sent Events): buffering wajib dimatikan.
     location ~ ^/api/folders/[^/]+/log$ {
@@ -141,8 +152,13 @@ server {
     add_header Cloudflare-CDN-Cache-Control "no-store" always;
 
     # Bawaan nginx menolak body di atas 1 MB dengan 413. Naikkan supaya upload ke app dev
-    # (gambar, berkas impor, dst.) tidak ditolak nginx; sesuaikan bila perlu.
+    # (gambar, berkas impor, dst.) tidak ditolak nginx; sesuaikan bila perlu. Request TANPA akses
+    # tidak menulis body ke disk: lihat penjaga method di @exchange.
     client_max_body_size 100m;
+
+    # Maks request serentak per IP klien ke host dev (zona di atas).
+    limit_conn devgate_perip 200;
+    limit_conn_status 429;
 
     # Subrequest internal untuk memeriksa cookie akses di auth service (204 lolos, 401 tolak).
     location = /_auth {
@@ -162,6 +178,23 @@ server {
     # `rewrite ^ /exchange? break;` (`?` di akhir mencegah query asli ditempel ulang,
     # sementara `$request_uri` di header `X-Original-URI` tetap utuh dengan `?t=`).
     location @exchange {
+        # Tipe isi 401 dari `return` di bawah (default_type/charset tidak boleh di dalam `if`).
+        default_type text/plain;
+        charset utf-8;
+
+        # Penukaran token hanya lewat navigasi GET/HEAD. Request lain (mis. POST besar) yang sampai
+        # di sini berarti belum punya akses: tolak SEKARANG. Tanpa penjaga ini nginx tetap membaca
+        # seluruh body (sampai client_max_body_size) ke file sementara sebelum membalas 401, dan
+        # `proxy_pass_request_body off` maupun `client_max_body_size` kecil di sini tidak mencegahnya
+        # (diuji). `return` berjalan di fase rewrite, sebelum body dibaca. Isi dan header dibuat sama
+        # dengan 401 polos dari auth service; `add_header` diulang karena blok `if` memutus warisan.
+        if ($request_method !~ ^(GET|HEAD)$) {
+            add_header Cache-Control "no-store" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header Cloudflare-CDN-Cache-Control "no-store" always;
+            return 401 "unauthorized";
+        }
+
         rewrite ^ /exchange? break;
         proxy_pass http://127.0.0.1:8787;
         proxy_method GET;
@@ -207,4 +240,29 @@ server {
         # Timeout panjang supaya koneksi WebSocket / HMR yang idle tidak cepat putus.
         proxy_read_timeout 1h;
     }
+}
+
+# 3. Catch-all (WAJIB): menangkap semua Host yang bukan gate atau PORT-dev (IP polos, host
+# tak dikenal, `0-dev.domainmu.com`, dst.). Tanpa ini, request seperti itu jatuh ke server
+# pertama yang listen di port yang sama: blok gate di atas, atau site default bawaan
+# Debian/Ubuntu (access log `combined` yang menulis query `?t=`). Hapus juga symlink
+# /etc/nginx/sites-enabled/default (lihat docs/INSTALL.md, bagian catch-all).
+# `ssl_reject_handshake` (nginx >= 1.19.4) menolak handshake TLS tanpa sertifikat; pada nginx
+# lebih lama, ganti dengan `ssl_certificate` + `ssl_certificate_key` sembarang (self-signed).
+server {
+    listen 80 default_server;
+    # IPv6: buka komentar HANYA bila blok lain memakai `listen [::]`; keduanya harus berpasangan.
+    # listen [::]:80 default_server;
+    server_name _;
+    access_log off;
+    return 444;
+}
+
+server {
+    listen 443 ssl default_server;
+    # listen [::]:443 ssl default_server;
+    server_name _;
+    ssl_reject_handshake on;
+    access_log off;
+    return 444;
 }

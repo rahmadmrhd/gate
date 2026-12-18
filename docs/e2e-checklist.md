@@ -15,6 +15,7 @@ Checklist ini untuk memverifikasi Dev Gate secara nyata bersama nginx, Cloudflar
 - [ ] Login 5 kali gagal berturut-turut -> percobaan ke-6 terkena rate limit walau kredensial benar.
 - [ ] Login dengan password + kode TOTP benar -> berhasil masuk ke UI gate; cookie `gate_owner` memiliki atribut `HttpOnly`, `Secure`, `SameSite=Lax`, tanpa atribut `Domain`.
 - [ ] Logout lalu coba login ulang memakai kode TOTP yang sama persis di jendela 30 detik yang sama -> ditolak (anti-replay).
+- [ ] Request ke API gate dengan header `Sec-Fetch-Site: cross-site` (mis. `curl -H 'Sec-Fetch-Site: cross-site' ...` dengan cookie pemilik) -> `403`; tanpa header atau `same-origin` -> normal.
 
 ## 3. Daftar folder, deteksi port, dan aturan bind
 
@@ -48,12 +49,14 @@ Checklist ini untuk memverifikasi Dev Gate secara nyata bersama nginx, Cloudflar
 - [ ] Salin cookie `gate_s` dari port A dan kirim ke host port B -> ditolak `401` polos.
 - [ ] Klik **Cabut** pada link di UI -> muat ulang halaman di browser lain -> langsung `401` polos.
 - [ ] Klik **Cabut semua akses** untuk satu port -> tab pemilik (`owner`) maupun browser penerima (`share`) pada port tersebut keduanya langsung `401` saat dimuat ulang.
+- [ ] App yang mengabaikan env `PORT` (listen di port lain dari port tetap): buat link bagikan, hentikan project, klik **Cabut semua akses** pada baris project yang stopped -> konfirmasi menyebut KEDUA port (tetap dan listen terakhir), dan link bagikan tadi mati.
+- [ ] App dev yang memakai parameter `?t=<43 karakter acak>` miliknya sendiri (dengan cookie sah) -> halaman tetap termuat apa adanya (tidak di-redirect, tidak 401).
 - [ ] Uji link kedaluwarsa (mundurkan `expires_at` di tabel `links` SQLite atau tunggu lewat 24 jam) -> muat ulang dengan cookie lama maupun akses URL `?t=` -> `401` polos.
 - [ ] Uji port dipakai project lain: hentikan project A, jalankan project B dari folder berbeda di port yang sama -> muat ulang dengan cookie/link milik project A -> `401` polos (status dan badan identik dengan kasus tanpa cookie).
 
 ## 7. Keamanan log dan siklus hidup service
 
-- [ ] Periksa `/var/log/nginx/devgate-dev.access.log` setelah beberapa kali klik **Buka** dan **Bagikan** -> tidak ada `?t=` atau nilai token yang tercatat di log.
+- [ ] Periksa `/var/log/nginx/devgate-dev.access.log` dan `/var/log/nginx/devgate-gate.access.log` setelah beberapa kali klik **Buka** dan **Bagikan** -> tidak ada `?t=` atau nilai token yang tercatat di log.
 - [ ] Periksa `/var/log/nginx/devgate-dev.error.log` (level `crit`) dan `/var/log/nginx/error.log` setelah mematikan app dev lalu membuka link bagikan -> tidak ada baris `request: "GET /?t=..."` atau nilai token. (Konsekuensi yang diterima: galat upstream seperti `connect() failed` tidak tercatat di log host dev.)
 - [ ] Buka `http://<port>-dev.domainmu.com/?t=XXXX` (bila "Always Use HTTPS" Cloudflare dimatikan sementara) -> `301` ke `https://` dengan header `Cache-Control: no-store` dan `Referrer-Policy: no-referrer`; log akses tanpa `?t=`.
 - [ ] Jalankan `sudo systemctl restart devgate` saat ada project berjalan dari UI -> semua proses anak ikut berhenti (`KillMode=control-group`), dan sesi login pemilik di browser perlu login ulang.
@@ -65,7 +68,10 @@ Checklist ini untuk memverifikasi Dev Gate secara nyata bersama nginx, Cloudflar
 - [ ] Setelah langkah di atas, tanpa cookie (`curl -sI https://<port>-dev.domainmu.com/app.js`) -> `401`, bukan `200` dari cache.
 - [ ] Cabut link yang barusan dipakai, lalu `curl -sI https://<port>-dev.domainmu.com/app.js` tanpa cookie -> tetap `401` (tidak ada salinan cache yang tersisa).
 - [ ] Cookie akses tidak bocor ke app dev: jalankan app dev yang mencetak header `Cookie` yang diterimanya (mis. endpoint `/echo-cookie`), buka lewat link bagikan, lalu kirim `Cookie: a=1; gate_s=...; b=2` -> app hanya melihat `a=1; b=2`; cookie bernama mirip (`my_gate_s`, `xgate_s`) tetap diteruskan. (Bila `access_cookie` diubah, nama di `map` nginx harus ikut diubah.)
-- [ ] Upload berkas sekitar 2 MB ke app dev lewat host dev -> tidak dibalas `413` oleh nginx (batas `client_max_body_size` 100m).
+- [ ] Upload berkas sekitar 2 MB ke app dev lewat host dev (dengan cookie sah) -> tidak dibalas `413` oleh nginx (batas `client_max_body_size` 100m).
+- [ ] POST besar (mis. 2 MB) ke host dev TANPA cookie -> `401` polos (`unauthorized`, `text/plain`), dan tidak ada file sementara besar di `client_body_temp_path` (otomatis diuji `scripts/e2e-nginx.sh`).
+- [ ] Browser dengan dua cookie `gate_s` (mis. satu bernama sama ditanam dengan `Domain=domainmu.com` lewat situs saudara) -> host dev membalas `401`; hapus salah satunya lalu muat ulang -> normal.
+- [ ] Catch-all `default_server`: `curl -s -H 'Host: 0-dev.domainmu.com' http://127.0.0.1/` dari VPS -> koneksi ditutup tanpa jawaban (`Empty reply`); handshake TLS ke nama acak ditolak; `/etc/nginx/sites-enabled/default` sudah dihapus (lihat `docs/INSTALL.md`, langkah 7); bila IPv6 dipakai, `curl -6` ke nama acak juga ditolak.
 - [ ] IPv6: bila ada record `AAAA`, `curl -6 -sI https://gate.domainmu.com/` dan host dev merespons dari blok Gate (bukan vhost default), dan nginx sudah `listen [::]`. Bila tidak ada IPv6, pastikan tidak ada record `AAAA`.
 - [ ] Firewall VPS: port 80/443 hanya menerima rentang IP Cloudflare; `curl --resolve gate.domainmu.com:443:<IP-VPS> https://gate.domainmu.com/` dari luar rentang itu -> koneksi ditolak atau timeout.
 

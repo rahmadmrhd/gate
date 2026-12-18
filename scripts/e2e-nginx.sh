@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Uji end-to-end alur auth: nginx (tanpa TLS, port tinggi) + gate serve + server dev palsu.
 # Syarat: nginx, python3, curl, dan Go ada. Tidak butuh root; semua di folder temp.
-# Tidak menguji: TLS, Cloudflare, dan websocket.
-# E2E_STRICT=1 mengaktifkan pemeriksaan yang menunggu perbaikan Dispatch (host port tidak sah).
+# Tidak menguji: TLS (ssl_reject_handshake diganti return 444 di blok catch-all), Cloudflare, dan websocket.
 set -euo pipefail
 export PATH="$HOME/.local/go/bin:$PATH"
 cd "$(dirname "$0")/.."
@@ -85,6 +84,10 @@ s = s.replace("127.0.0.1:8787", "127.0.0.1:" + gate_port)
 s = s.replace("listen 80;", "listen 127.0.0.1:" + http_port + ";", 1)
 s = re.sub(r"\s*listen 443 ssl;\n\s*http2 on;", f"\n    listen 127.0.0.1:{port};", s)
 s = re.sub(r"\s*ssl_certificate(_key)?\s+[^;]+;", "", s)
+# Blok catch-all (default_server) ikut dipindah ke port uji; handshake TLS tak bisa diuji, jadi tinggal return 444.
+s = s.replace("listen 80 default_server;", "listen 127.0.0.1:" + http_port + " default_server;", 1)
+s = s.replace("listen 443 ssl default_server;", "listen 127.0.0.1:" + port + " default_server;", 1)
+s = s.replace("ssl_reject_handshake on;", "", 1)
 s = re.sub(r"/var/log/nginx/", t + "/", s)
 # Snippet realip diarahkan ke salinan di folder temp (nginx -t ikut memeriksa isinya).
 s = s.replace("/etc/nginx/snippets/cloudflare-realip.conf", t + "/cloudflare-realip.conf")
@@ -102,7 +105,7 @@ nginx -t -c "$T/nginx.conf" -p "$T" 2>&1 | tail -2
 nginx -c "$T/nginx.conf" -p "$T"
 PIDS+=("$(cat "$T/nginx.pid")")
 
-for i in $(seq 1 30); do curl -s "http://127.0.0.1:$GATE_PORT/" -o /dev/null && break; sleep 0.2; done
+for i in $(seq 1 30); do curl -s "http://127.0.0.1:$GATE_PORT/" -o /dev/null && curl -s "http://127.0.0.1:$DEV_PORT/" -o /dev/null && break; sleep 0.2; done
 
 U="http://127.0.0.1:$NGX_PORT"
 DEVH="$DEV_PORT-dev.$DOM"
@@ -157,14 +160,12 @@ done
 grep -rqF TOKENREDIR "$T"/*.log && fail "token bocor ke log lewat redirect port 80"
 
 # (b) host port tidak sah dijawab 401 (bukan 500).
-# aktif setelah perbaikan Dispatch
-if [ "${E2E_STRICT:-0}" = 1 ]; then
-  C=$(code -H "Host: 99999-dev.$DOM" "$U/"); [ "$C" = 401 ] || fail "host 99999-dev harus 401, dapat $C"
-  # 0-dev tidak cocok regex server_name nginx: jatuh ke blok gate, bukan ke dev (404, tak pernah 200/500).
-  C=$(code -H "Host: 0-dev.$DOM" "$U/"); [ "$C" = 404 ] || fail "host 0-dev harus 404, dapat $C"
-else
-  echo "lewati: host 99999-dev/0-dev -> 401 (set E2E_STRICT=1 setelah perbaikan Dispatch)"
-fi
+C=$(code -H "Host: 99999-dev.$DOM" "$U/"); [ "$C" = 401 ] || fail "host 99999-dev harus 401, dapat $C"
+# 0-dev dan host tak dikenal tidak cocok regex server_name nginx: ditangkap blok catch-all (return 444 = koneksi
+# ditutup tanpa jawaban, curl melaporkan 000), tidak pernah sampai ke blok gate atau dev.
+for h in "0-dev.$DOM" "acak.$DOM" "10.0.0.1"; do
+  C=$(code -H "Host: $h" "$U/" || true); [ "$C" = 000 ] || fail "host $h harus ditangkap catch-all (000), dapat $C"
+done
 
 # (c) cookie akses Gate tidak sampai ke app dev; cookie lain tetap utuh.
 echocookie() { curl -s -H "Host: $DEVH" -H "Cookie: $1" "$U/echo-cookie"; }
@@ -193,6 +194,44 @@ C=$(code -X POST -H "Host: $DEVH" -H "Cookie: $ACCESS" -H 'Content-Type: applica
   --data-binary "@$T/body.bin" "$U/upload")
 [ "$C" != 413 ] || fail "upload 2 MB ditolak 413"
 [ "$C" = 200 ] || fail "upload 2 MB harus sampai ke app dev (200), dapat $C"
+
+# (f) POST besar TANPA akses: dijawab 401 polos, dan body tidak ditulis ke file sementara nginx. File itu
+# langsung di-unlink oleh nginx, jadi terlihat hanya lewat /proc/<worker>/fd. Kontrol positif: POST yang sama
+# DENGAN cookie sah memang membuat file sementara (membuktikan deteksinya tidak kosong).
+tmp_body_fds() {
+  local p f
+  for p in $(pgrep -P "$(cat "$T/nginx.pid")"); do
+    for f in /proc/$p/fd/*; do
+      case "$(readlink "$f" 2>/dev/null)" in "$T"/b/*) echo x ;; esac
+    done
+  done
+}
+head -c 2097152 /dev/zero > "$T/body2m.bin"
+# Jawaban 401 untuk POST tanpa akses sama dengan 401 polos untuk GET (isi, Content-Type, no-store).
+curl -s -D "$T/hpost" -o "$T/bpost" -X POST -H "Host: $DEVH" -H 'Content-Type: application/octet-stream' --data-binary 'x' "$U/upload" || true
+tr -d '\r' < "$T/hpost" | grep -q '^HTTP/[0-9.]* 401' || { cat "$T/hpost" >&2; fail "POST tanpa akses harus 401"; }
+[ "$(cat "$T/bpost")" = unauthorized ] || fail "badan 401 POST harus 'unauthorized'"
+for h in '^content-type: text/plain; charset=utf-8$' '^cache-control: no-store$' '^cloudflare-cdn-cache-control: no-store$'; do
+  tr -d '\r' < "$T/hpost" | grep -qi "$h" || { cat "$T/hpost" >&2; fail "header 401 POST kurang: $h"; }
+done
+curl -s -o /dev/null -X POST -H "Host: $DEVH" -H 'Content-Type: application/octet-stream' --limit-rate 400k \
+  --data-binary "@$T/body2m.bin" "$U/upload" &
+UPL=$!
+for i in $(seq 1 8); do
+  sleep 0.25
+  [ -z "$(tmp_body_fds)" ] || { kill "$UPL" 2>/dev/null; fail "POST besar tanpa akses menulis body ke file sementara nginx"; }
+done
+kill "$UPL" 2>/dev/null || true; wait "$UPL" 2>/dev/null || true
+curl -s -o /dev/null -X POST -H "Host: $DEVH" -H "Cookie: $ACCESS" -H 'Content-Type: application/octet-stream' --limit-rate 400k \
+  --data-binary "@$T/body2m.bin" "$U/upload" &
+UPL=$!
+seen=
+for i in $(seq 1 20); do
+  sleep 0.25
+  [ -z "$(tmp_body_fds)" ] || { seen=1; break; }
+done
+kill "$UPL" 2>/dev/null || true; wait "$UPL" 2>/dev/null || true
+[ -n "$seen" ] || fail "kontrol positif: POST dengan cookie sah tidak terlihat membuat file sementara (deteksi tidak valid)"
 
 curl -s -o /dev/null -H "Host: $GATEH" -H "Cookie: $OWNER" -H 'Content-Type: application/json' \
   -d '{}' "$U/api/ports/$DEV_PORT/revoke-all"

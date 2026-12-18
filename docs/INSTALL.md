@@ -107,13 +107,27 @@ Perintah ini mencetak dua baris:
 - `secret: ...` -> salin nilai base32 ini ke field `totp_secret` di `/etc/devgate/config.json`.
 - `uri: otpauth://totp/Gate?secret=...&issuer=Gate` -> daftarkan ke aplikasi authenticator (Aegis, Ente Auth, Google Authenticator, 1Password, dll.) dengan memasukkan secret secara manual atau membuat QR lokal dari URI tersebut.
 
+Gate menolak `totp_secret` yang kurang dari 16 karakter base32 (80 bit); secret dari `gate totp-setup` (32 karakter) sudah memenuhi.
+
+#### Pemulihan bila kode TOTP selalu ditolak setelah jam VPS bergeser
+
+Gate menyimpan langkah TOTP terakhir yang terpakai (tabel `totp_state`) supaya kode yang sama tidak bisa dipakai dua kali, juga setelah restart. Bila jam VPS pernah melompat maju (mis. NTP rusak) lalu dikoreksi, langkah tersimpan bisa jauh di depan jam sekarang dan menolak semua kode sampai waktu menyusul. Gate sudah mengabaikan langkah tersimpan yang lebih maju dari jam sekarang (+1 langkah) saat start dan menulis `WARN ownerauth: langkah TOTP tersimpan lebih maju dari jam sekarang, diabaikan` di journal; login berhasil berikutnya menimpanya. Bila login tetap gagal, pastikan jam VPS benar (`timedatectl`), lalu kosongkan tabelnya dan restart:
+
+```bash
+sudo systemctl stop devgate
+sudo sqlite3 /var/lib/devgate/gate.db 'DELETE FROM totp_state;'
+sudo systemctl start devgate
+```
+
 ### Sesuaikan field lain di `/etc/devgate/config.json`
 
-- `domain`: ganti `domainmu.com` dengan domain aslimu.
-- `gate_host`: ganti `gate.domainmu.com` (bawaan `gate.<domain>`).
+- `domain`: ganti `domainmu.com` dengan domain aslimu. Hanya hostname (huruf, angka, tanda hubung, titik); tanpa `https://`, slash, atau port.
+- `gate_host`: ganti `gate.domainmu.com` (bawaan `gate.<domain>`); aturan penulisan sama dengan `domain`.
+- `owner_cookie`, `access_cookie`: nama cookie (bawaan `gate_owner` dan `gate_s`); huruf, angka, dan tanda baca token RFC 6265 saja (tanpa spasi, `;`, `=`, koma, atau tanda kutip).
 - `db_path`: lokasi SQLite (bawaan `/var/lib/devgate/gate.db`; folder `/var/lib/devgate` dibuat otomatis oleh systemd lewat `StateDirectory=devgate`).
 - `projects_root`: folder yang berisi subfolder project (mis. `/home/dev/projects`).
 - `exclude_dirs`: subfolder yang dilewati dari daftar project (bawaan `[".wt"]`).
+- File config harus berisi tepat satu objek JSON (data sisa setelah `}` ditolak) dan tanpa field yang tidak dikenal.
 - `port_min`, `port_max`, `blocklist`: rentang port (bawaan `3000`–`9999`) dan port terblokir. Port `listen` milik gate sendiri (`8787`) otomatis ikut diblokir.
 
 ---
@@ -145,24 +159,14 @@ Hal lain yang diatur contoh konfigurasi (baca komentar di dalamnya):
 
 - **error_log host dev dibatasi level `crit`** (`/var/log/nginx/devgate-dev.error.log`). Format tanpa query hanya berlaku untuk access log; error log nginx menulis `request: "GET /?t=TOKEN"` setiap ada galat (mis. app dev mati). Konsekuensinya, galat upstream (`connect() failed`, dst.) tidak tercatat di sana, jadi diagnosis lewat log nginx berkurang; lihat status project dari UI Gate. Untuk debug sementara turunkan ke `error`, lalu kembalikan dan hapus lognya.
 - **Cookie akses Gate dibuang dari request ke app dev** lewat `map $http_cookie $devgate_upstream_cookie` + `proxy_set_header Cookie $devgate_upstream_cookie;`. Nama cookie bawaan `gate_s`. Bila `access_cookie` di `/etc/devgate/config.json` diubah, **ganti `gate_s` pada tiga baris regex di `map`** dengan nama yang sama; bila tidak, cookie akses bocor ke app dev. Subrequest `/_auth` dan penukaran token tetap menerima cookie asli.
-- **`client_max_body_size 100m`** di host dev, supaya upload ke app dev tidak dibalas `413` oleh batas bawaan nginx (1 MB). Ubah sesuai kebutuhan.
+- **`client_max_body_size 100m`** di host dev, supaya upload ke app dev tidak dibalas `413` oleh batas bawaan nginx (1 MB). Ubah sesuai kebutuhan. Request **tanpa akses** yang membawa body (mis. POST besar tanpa cookie) tidak ditulis ke file sementara: `@exchange` membalas `401` untuk method selain GET/HEAD sebelum nginx membaca body (diuji di `scripts/e2e-nginx.sh`).
+- **`limit_conn devgate_perip 200`** di host dev: batas request serentak per IP klien (status `429`). Naikkan bila muncul pada pemakaian wajar.
+- **Blok gate** memakai format log tanpa query dan `error_log` level `crit` (`/var/log/nginx/devgate-gate.*.log`), sama seperti host dev.
 - **Header `Cloudflare-CDN-Cache-Control: no-store`** pada host dev (lihat langkah 3).
 
 ### IPv6
 
-Contoh konfigurasi hanya listen di IPv4. Bila memakai record `AAAA` dan server punya IPv6, buka komentar baris `listen [::]:80;` dan `listen [::]:443 ssl;` di setiap blok. **Tanpa itu, jangan buat record `AAAA`**: request lewat IPv6 akan jatuh ke vhost default nginx, yang biasanya memakai access log `combined` dan menulis query `?t=` ke log.
-
-Pastikan vhost default nginx (mis. `/etc/nginx/sites-enabled/default`) **tidak menerima host Gate** dan tidak mencatat URL lengkap. Contoh vhost penangkap semua yang aman (tolak handshake TLS dan koneksi tanpa nama dikenal; nginx 1.19.4+):
-
-```nginx
-server {
-    listen 80 default_server;
-    listen 443 ssl default_server;
-    ssl_reject_handshake on;
-    access_log off;
-    return 444;
-}
-```
+Contoh konfigurasi hanya listen di IPv4. Bila memakai record `AAAA` dan server punya IPv6, buka komentar baris `listen [::]:80;` dan `listen [::]:443 ssl;` di setiap blok, **termasuk dua blok catch-all** (langkah 7). **Tanpa itu, jangan buat record `AAAA`**: request lewat IPv6 akan jatuh ke vhost default nginx, yang biasanya memakai access log `combined` dan menulis query `?t=` ke log.
 
 ### Firewall: hanya IP Cloudflare
 
@@ -170,7 +174,19 @@ server {
 
 ---
 
-## 7. Aktifkan service systemd
+## 7. Catch-all `default_server` (WAJIB)
+
+Tanpa vhost penangkap semua, request dengan `Host` yang tidak dikenal (alamat IP polos, domain lain yang diarahkan ke VPS, `0-dev.domainmu.com`, dst.) jatuh ke server **pertama** yang listen di port yang sama: blok gate, atau site default bawaan nginx. Site default memakai access log `combined` yang menulis URL lengkap (termasuk `?t=TOKEN`), dan blok gate akan melayani host yang bukan miliknya. Karena itu pasang dua blok catch-all yang sudah ada di bagian bawah `deploy/nginx.conf.example` (`listen 80 default_server;` dan `listen 443 ssl default_server;`) dan lakukan ini:
+
+1. **Hapus site default bawaan Debian/Ubuntu**: `sudo rm /etc/nginx/sites-enabled/default` (berkasnya di `sites-available` boleh dibiarkan). Bila tidak dihapus, `nginx -t` gagal dengan `a duplicate default server` (site bawaan juga memakai `default_server`).
+2. **IPv4 wajib; IPv6 mengikuti.** Catch-all harus ada untuk setiap alamat yang dipakai blok lain. Bila blok gate dan host dev memakai `listen [::]:443 ssl;` dan `listen [::]:80;`, buka juga komentar `listen [::]:80 default_server;` dan `listen [::]:443 ssl default_server;` di blok catch-all. Bila host tidak punya IPv6, biarkan semuanya terkomentar dan jangan buat record `AAAA`.
+3. Blok 443 memakai `ssl_reject_handshake on;` (nginx 1.19.4+): handshake TLS ke nama yang tidak dikenal ditolak tanpa sertifikat. Pada nginx lebih lama, hapus baris itu dan tambahkan `ssl_certificate` serta `ssl_certificate_key` sembarang (self-signed). Blok 80 dan 443 sama-sama `return 444` (koneksi ditutup tanpa jawaban) dan `access_log off`.
+
+Cara memeriksa: `curl -sk --resolve acak.domainmu.com:443:127.0.0.1 https://acak.domainmu.com/` dari VPS harus gagal (handshake ditolak), dan `curl -s -H 'Host: 0-dev.domainmu.com' http://127.0.0.1/` harus menutup koneksi tanpa jawaban (`curl: (52) Empty reply from server`). `0-dev.domainmu.com` memang tidak cocok regex host dev, jadi ditangkap catch-all, bukan Gate.
+
+---
+
+## 8. Aktifkan service systemd
 
 Salin file unit dan sesuaikan `User`/`Group` (ganti `dev` bila username berbeda) serta `PATH` jika Node/nvm/fnm/Go/Cargo/PHP berada di direktori home:
 
@@ -192,7 +208,7 @@ Buka `https://gate.domainmu.com` di browser, lalu login memakai password dan kod
 
 ---
 
-## 8. Aturan bind server dev (WAJIB `127.0.0.1`)
+## 9. Aturan bind server dev (WAJIB `127.0.0.1`)
 
 Dev Gate **hanya** menampilkan dan mem-proxy server yang listen di `127.0.0.1`:
 
@@ -202,7 +218,7 @@ Dev Gate **hanya** menampilkan dan mem-proxy server yang listen di `127.0.0.1`:
 
 ---
 
-## 9. Catatan per framework
+## 10. Catatan per framework
 
 Karena nginx meneruskan header `Host` asli (`PORT-dev.domainmu.com`), beberapa framework yang memeriksa `Host` atau URL proxy perlu penyesuaian kecil.
 
@@ -241,7 +257,7 @@ export default defineConfig({
 
 ---
 
-## 10. Peringatan keamanan
+## 11. Peringatan keamanan
 
 - **Sesi pemilik sangat berkuasa:** sesi login di `gate.domainmu.com` bisa menjalankan dan menghentikan server project di VPS (meski menambah/mengubah/menghapus custom command tetap meminta password ulang). Gunakan password kuat, jaga aplikasi TOTP, dan logout bila memakai perangkat bersama.
 - **Link bagikan memberi akses penuh ke app dev:** penerima link bisa mengakses seluruh aplikasi dev tersebut, termasuk panel admin, debug toolbar, atau halaman tanpa autentikasi di mode development. **Jangan bagikan link ke orang yang tidak dipercaya**, dan segera klik **Cabut** bila link sudah tidak diperlukan.

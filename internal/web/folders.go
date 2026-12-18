@@ -1,0 +1,410 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"devgate/internal/discover"
+	"devgate/internal/ownerauth"
+	"devgate/internal/projects"
+	"devgate/internal/runner"
+	"devgate/internal/store"
+)
+
+const (
+	maxCustomName    = 60
+	maxCustomCommand = 2000
+	sseHeartbeat     = 15 * time.Second
+)
+
+// projectRunner adalah bagian runner.Runner yang dipakai handler folder.
+type projectRunner interface {
+	Start(ctx context.Context, project, dir string, argv []string, shell string) error
+	Stop(ctx context.Context, project string) error
+	Restart(ctx context.Context, project, dir string, argv []string, shell string) error
+	Status(ctx context.Context, project string) runner.Status
+	Subscribe(project string) (history []string, live <-chan string, cancel func())
+}
+
+// customStore adalah bagian store.Store untuk custom command.
+type customStore interface {
+	AddCustom(ctx context.Context, project, name, command string) (int64, error)
+	UpdateCustom(ctx context.Context, id int64, name, command string) error
+	DeleteCustom(ctx context.Context, id int64) error
+	ListCustom(ctx context.Context, project string) ([]store.CustomCommand, error)
+	CustomByID(ctx context.Context, id int64) (store.CustomCommand, error)
+}
+
+var (
+	_ projectRunner = (*runner.Runner)(nil)
+	_ customStore   = (*store.Store)(nil)
+)
+
+type commandJSON struct {
+	ID      string `json:"id"`
+	Label   string `json:"label"`
+	Custom  bool   `json:"custom"`
+	Command string `json:"command,omitempty"` // hanya untuk custom (dipakai dialog ubah)
+}
+
+type folderJSON struct {
+	Name     string        `json:"name"`
+	State    runner.State  `json:"state"`
+	Port     int           `json:"port"`
+	PID      int           `json:"pid"`
+	Note     string        `json:"note"`
+	ExitErr  string        `json:"exitErr"`
+	Commands []commandJSON `json:"commands"`
+	External bool          `json:"external"`
+}
+
+type externalJSON struct {
+	Name     string `json:"name"`
+	Port     int    `json:"port"`
+	Cmd      string `json:"cmd"`
+	External bool   `json:"external"`
+}
+
+// resolve memvalidasi nama folder lewat hasil pemindaian root (404 bila gagal).
+func (g *gate) resolve(w http.ResponseWriter, name string) (projects.Project, bool) {
+	if g.cfg.ProjectsRoot == "" {
+		writeErr(w, http.StatusNotFound, "project tidak ditemukan")
+		return projects.Project{}, false
+	}
+	p, err := projects.Resolve(g.cfg.ProjectsRoot, name, g.cfg.ExcludeDirs)
+	if errors.Is(err, projects.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "project tidak ditemukan")
+		return p, false
+	}
+	if err != nil {
+		slog.Error("resolve project", "err", err)
+		writeErr(w, http.StatusInternalServerError, "terjadi kesalahan")
+		return p, false
+	}
+	return p, true
+}
+
+// commands: perintah terdeteksi lalu custom command project (dibaca ulang tiap permintaan).
+func (g *gate) commands(ctx context.Context, p projects.Project) ([]commandJSON, error) {
+	out := []commandJSON{}
+	for _, c := range projects.Detect(p.Dir) {
+		out = append(out, commandJSON{ID: c.ID, Label: c.Label})
+	}
+	cs, err := g.custom.ListCustom(ctx, p.Name)
+	if err != nil {
+		return nil, err
+	}
+	for _, c := range cs {
+		out = append(out, commandJSON{ID: "custom:" + strconv.FormatInt(c.ID, 10), Label: c.Name, Custom: true, Command: c.Command})
+	}
+	return out, nil
+}
+
+func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
+	ctx := r.Context()
+	out := []any{}
+	owned := map[int]bool{} // port milik folder yang sedang running/blocked
+	if g.cfg.ProjectsRoot != "" {
+		ps, err := projects.Scan(g.cfg.ProjectsRoot, g.cfg.ExcludeDirs)
+		if err != nil {
+			slog.Error("scan projects", "err", err)
+			writeErr(w, http.StatusInternalServerError, "gagal membaca folder project")
+			return
+		}
+		for _, p := range ps {
+			st := g.runner.Status(ctx, p.Name)
+			cmds, err := g.commands(ctx, p)
+			if err != nil {
+				writeErr(w, http.StatusInternalServerError, "terjadi kesalahan")
+				return
+			}
+			if (st.State == runner.StateRunning || st.State == runner.StateBlocked) && st.Port > 0 {
+				owned[st.Port] = true
+			}
+			out = append(out, folderJSON{
+				Name: p.Name, State: st.State, Port: st.Port, PID: st.PID,
+				Note: st.Note, ExitErr: st.ExitErr, Commands: cmds,
+			})
+		}
+	}
+	if ls, err := g.scan(ctx); err == nil {
+		for _, l := range discover.Eligible(ls, g.cfg.PortAllowed) {
+			if !owned[l.Port] {
+				out = append(out, externalJSON{Name: discover.DisplayName(l.Project), Port: l.Port, Cmd: l.Cmd, External: true})
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// findCommand mencari ID perintah HANYA di hasil Detect dan custom milik project itu.
+// Mengembalikan argv (terdeteksi, tanpa shell) atau shell (custom).
+func (g *gate) findCommand(ctx context.Context, p projects.Project, id string) (argv []string, shell string, ok bool, err error) {
+	if rest, found := strings.CutPrefix(id, "custom:"); found {
+		n, perr := strconv.ParseInt(rest, 10, 64)
+		if perr != nil {
+			return nil, "", false, nil
+		}
+		cs, err := g.custom.ListCustom(ctx, p.Name)
+		if err != nil {
+			return nil, "", false, err
+		}
+		for _, c := range cs {
+			if c.ID == n {
+				return nil, c.Command, true, nil
+			}
+		}
+		return nil, "", false, nil
+	}
+	for _, c := range projects.Detect(p.Dir) {
+		if c.ID == id {
+			return c.Argv, "", true, nil
+		}
+	}
+	return nil, "", false, nil
+}
+
+func runnerErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, runner.ErrPortInUse):
+		writeErr(w, http.StatusConflict, "port tetap project sedang dipakai proses lain; hentikan proses itu lalu coba lagi ("+err.Error()+")")
+	case errors.Is(err, runner.ErrAlreadyRunning):
+		writeErr(w, http.StatusConflict, "project sudah berjalan")
+	case errors.Is(err, runner.ErrMaxReached):
+		writeErr(w, http.StatusTooManyRequests, "jumlah project berjalan sudah mencapai batas")
+	default:
+		slog.Error("runner", "err", err)
+		writeErr(w, http.StatusInternalServerError, "gagal menjalankan project")
+	}
+}
+
+// startOrRestart: body hanya {commandId}; teks perintah tidak pernah diterima.
+func (g *gate) startOrRestart(restart bool) func(http.ResponseWriter, *http.Request, string) {
+	return func(w http.ResponseWriter, r *http.Request, _ string) {
+		p, ok := g.resolve(w, r.PathValue("name"))
+		if !ok {
+			return
+		}
+		var in struct {
+			CommandID string `json:"commandId"`
+		}
+		if !decode(w, r, &in) {
+			return
+		}
+		argv, shell, found, err := g.findCommand(r.Context(), p, in.CommandID)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, "terjadi kesalahan")
+			return
+		}
+		if !found {
+			writeErr(w, http.StatusBadRequest, "perintah tidak dikenal")
+			return
+		}
+		action := "start"
+		if restart {
+			err = g.runner.Restart(r.Context(), p.Name, p.Dir, argv, shell)
+			action = "restart"
+		} else {
+			err = g.runner.Start(r.Context(), p.Name, p.Dir, argv, shell)
+		}
+		if err != nil {
+			runnerErr(w, err)
+			return
+		}
+		slog.Info("project "+action, "project", p.Name, "commandId", in.CommandID)
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	}
+}
+
+func (g *gate) stop(w http.ResponseWriter, r *http.Request, _ string) {
+	p, ok := g.resolve(w, r.PathValue("name"))
+	if !ok {
+		return
+	}
+	if !decode(w, r, &struct{}{}) {
+		return
+	}
+	if err := g.runner.Stop(r.Context(), p.Name); err != nil {
+		runnerErr(w, err)
+		return
+	}
+	slog.Info("project stop", "project", p.Name)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// logStream mengalirkan log lewat SSE: riwayat dulu, lalu baris baru, sampai klien putus.
+func (g *gate) logStream(w http.ResponseWriter, r *http.Request, _ string) {
+	p, ok := g.resolve(w, r.PathValue("name"))
+	if !ok {
+		return
+	}
+	history, live, cancel := g.runner.Subscribe(p.Name)
+	defer cancel()
+
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream")
+	h.Set("Cache-Control", "no-store")
+	h.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	rc := http.NewResponseController(w)
+	send := func(s string) bool {
+		if _, err := fmt.Fprint(w, s); err != nil {
+			return false
+		}
+		return rc.Flush() == nil
+	}
+	line := func(l string) bool {
+		b, _ := json.Marshal(l) // JSON string: aman dari newline dan karakter kontrol
+		return send("data: " + string(b) + "\n\n")
+	}
+	if !send(": ok\n\n") { // kirim header segera walau log masih kosong
+		return
+	}
+	for _, l := range history {
+		if !line(l) {
+			return
+		}
+	}
+	tick := time.NewTicker(sseHeartbeat)
+	defer tick.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case l, open := <-live:
+			if !open || !line(l) {
+				return
+			}
+		case <-tick.C:
+			if !send(": ping\n\n") {
+				return
+			}
+		}
+	}
+}
+
+// ---- custom command ----
+
+type customBody struct {
+	Name     string `json:"name"`
+	Command  string `json:"command"`
+	Password string `json:"password"`
+}
+
+func validCustom(b customBody) bool {
+	n, c := strings.TrimSpace(b.Name), strings.TrimSpace(b.Command)
+	return n != "" && c != "" &&
+		utf8.RuneCountInString(b.Name) <= maxCustomName && utf8.RuneCountInString(b.Command) <= maxCustomCommand &&
+		!strings.ContainsRune(b.Name, 0) && !strings.ContainsRune(b.Command, 0)
+}
+
+// checkPassword memverifikasi password ulang; menulis respons dan false bila gagal.
+func (g *gate) checkPassword(w http.ResponseWriter, r *http.Request, password string) bool {
+	switch err := g.auth.CheckPassword(clientIP(r), password); {
+	case err == nil:
+		return true
+	case errors.Is(err, ownerauth.ErrRateLimited):
+		writeErr(w, http.StatusTooManyRequests, "terlalu banyak percobaan, coba lagi nanti")
+	case errors.Is(err, ownerauth.ErrBadCredentials):
+		writeErr(w, http.StatusForbidden, "password salah")
+	default:
+		writeErr(w, http.StatusInternalServerError, "terjadi kesalahan")
+	}
+	return false
+}
+
+func (g *gate) customID(w http.ResponseWriter, r *http.Request) (int64, bool) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id < 1 {
+		writeErr(w, http.StatusBadRequest, "id tidak valid")
+		return 0, false
+	}
+	return id, true
+}
+
+func (g *gate) customCreate(w http.ResponseWriter, r *http.Request, _ string) {
+	p, ok := g.resolve(w, r.PathValue("name"))
+	if !ok {
+		return
+	}
+	var in customBody
+	if !decode(w, r, &in) {
+		return
+	}
+	if !validCustom(in) {
+		writeErr(w, http.StatusBadRequest, "nama 1-60 karakter dan perintah 1-2000 karakter, tanpa karakter NUL")
+		return
+	}
+	if !g.checkPassword(w, r, in.Password) {
+		return
+	}
+	id, err := g.custom.AddCustom(r.Context(), p.Name, in.Name, in.Command)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "terjadi kesalahan")
+		return
+	}
+	slog.Info("custom command", "aksi", "tambah", "project", p.Name, "id", id, "nama", in.Name)
+	writeJSON(w, http.StatusOK, map[string]string{"id": "custom:" + strconv.FormatInt(id, 10)})
+}
+
+func (g *gate) customUpdate(w http.ResponseWriter, r *http.Request, _ string) {
+	id, ok := g.customID(w, r)
+	if !ok {
+		return
+	}
+	var in customBody
+	if !decode(w, r, &in) {
+		return
+	}
+	if !validCustom(in) {
+		writeErr(w, http.StatusBadRequest, "nama 1-60 karakter dan perintah 1-2000 karakter, tanpa karakter NUL")
+		return
+	}
+	if !g.checkPassword(w, r, in.Password) {
+		return
+	}
+	if err := g.custom.UpdateCustom(r.Context(), id, in.Name, in.Command); err != nil {
+		customErr(w, err)
+		return
+	}
+	slog.Info("custom command", "aksi", "ubah", "id", id, "nama", in.Name)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (g *gate) customDelete(w http.ResponseWriter, r *http.Request, _ string) {
+	id, ok := g.customID(w, r)
+	if !ok {
+		return
+	}
+	var in struct {
+		Password string `json:"password"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	if !g.checkPassword(w, r, in.Password) {
+		return
+	}
+	if err := g.custom.DeleteCustom(r.Context(), id); err != nil {
+		customErr(w, err)
+		return
+	}
+	slog.Info("custom command", "aksi", "hapus", "id", id)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func customErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, store.ErrNotFound) {
+		writeErr(w, http.StatusNotFound, "perintah tidak ditemukan")
+		return
+	}
+	writeErr(w, http.StatusInternalServerError, "terjadi kesalahan")
+}

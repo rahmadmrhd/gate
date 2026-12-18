@@ -35,6 +35,7 @@ const (
 // ownerAuth adalah bagian ownerauth.Auth yang dipakai handler gate.
 type ownerAuth interface {
 	Login(ip, password, totp string) (string, error)
+	CheckPassword(ip, password string) error
 	Valid(sessionID string) bool
 	Logout(sessionID string)
 }
@@ -55,8 +56,8 @@ var (
 
 // Gate melayani UI dan API gate (`gate.<domain>`). Semua rute API selain
 // login butuh cookie pemilik yang valid; POST/DELETE wajib JSON.
-func Gate(cfg config.Config, auth ownerAuth, svc linkService, scan func(context.Context) ([]discover.Listener, error)) http.Handler {
-	g := &gate{cfg: cfg, auth: auth, svc: svc, scan: scan}
+func Gate(cfg config.Config, auth ownerAuth, svc linkService, scan func(context.Context) ([]discover.Listener, error), run projectRunner, custom customStore) http.Handler {
+	g := &gate{cfg: cfg, auth: auth, svc: svc, scan: scan, runner: run, custom: custom}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /{$}", g.static("index.html", "text/html; charset=utf-8"))
 	mux.HandleFunc("GET /app.js", g.static("app.js", "text/javascript; charset=utf-8"))
@@ -70,6 +71,15 @@ func Gate(cfg config.Config, auth ownerAuth, svc linkService, scan func(context.
 	mux.HandleFunc("GET /api/links", g.owner(g.listLinks))
 	mux.HandleFunc("DELETE /api/links/{id}", g.owner(g.revokeLink))
 	mux.HandleFunc("POST /api/ports/{port}/revoke-all", g.owner(g.revokeAll))
+
+	mux.HandleFunc("GET /api/folders", g.owner(g.folders))
+	mux.HandleFunc("POST /api/folders/{name}/start", g.owner(g.startOrRestart(false)))
+	mux.HandleFunc("POST /api/folders/{name}/restart", g.owner(g.startOrRestart(true)))
+	mux.HandleFunc("POST /api/folders/{name}/stop", g.owner(g.stop))
+	mux.HandleFunc("GET /api/folders/{name}/log", g.owner(g.logStream))
+	mux.HandleFunc("POST /api/folders/{name}/custom", g.owner(g.customCreate))
+	mux.HandleFunc("PUT /api/custom/{id}", g.owner(g.customUpdate))
+	mux.HandleFunc("DELETE /api/custom/{id}", g.owner(g.customDelete))
 
 	// Header pengaman dipasang ke semua respons (halaman maupun API).
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -103,10 +113,12 @@ func Dispatch(cfg config.Config, gate, devHost http.Handler) http.Handler {
 }
 
 type gate struct {
-	cfg  config.Config
-	auth ownerAuth
-	svc  linkService
-	scan func(context.Context) ([]discover.Listener, error)
+	cfg    config.Config
+	auth   ownerAuth
+	svc    linkService
+	scan   func(context.Context) ([]discover.Listener, error)
+	runner projectRunner
+	custom customStore
 }
 
 func (g *gate) static(name, ctype string) http.HandlerFunc {

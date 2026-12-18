@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -22,6 +23,7 @@ import (
 	"devgate/internal/discover"
 	"devgate/internal/links"
 	"devgate/internal/ownerauth"
+	"devgate/internal/runner"
 	"devgate/internal/store"
 	"devgate/internal/web"
 )
@@ -123,12 +125,18 @@ func serve(args []string) error {
 
 	svc := links.New(st, discover.Lookup, cfg.PortAllowed, time.Now)
 	auth := ownerauth.New(cfg.PasswordHash, cfg.TOTPSecret, time.Now)
-	handler := web.Dispatch(cfg, web.Gate(cfg, auth, svc, discover.Scan), web.DevHost(cfg, svc))
+	run := runner.New(cfg.MaxRunning, discover.Scan, st, cfg.PortMin, cfg.PortMax,
+		func(p int) bool { return !cfg.PortAllowed(p) })
+	handler := web.Dispatch(cfg, web.Gate(cfg, auth, svc, discover.Scan, run, st), web.DevHost(cfg, svc))
 
+	// Konteks dasar dibatalkan saat shutdown supaya stream log (SSE) ikut berhenti.
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	defer cancelBase()
 	srv := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -141,7 +149,10 @@ func serve(args []string) error {
 		return err
 	case <-ctx.Done():
 	}
+	cancelBase()
 	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return srv.Shutdown(shutCtx)
+	err = srv.Shutdown(shutCtx)
+	run.StopAll() // hentikan semua proses project sebelum keluar
+	return err
 }

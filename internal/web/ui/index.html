@@ -21,6 +21,10 @@
   <section id="app" hidden>
     <div class="bar"><h2>Project</h2><button id="logout" type="button">Keluar</button></div>
     <ul id="projects"></ul>
+    <section id="log-panel" hidden>
+      <div class="bar"><h3 id="log-title"></h3><button id="log-close" type="button">Tutup log</button></div>
+      <pre id="log-out"></pre>
+    </section>
     <h2>Link aktif</h2>
     <ul id="links"></ul>
   </section>
@@ -40,6 +44,20 @@
   <div class="row">
     <button id="share-create" type="button">Buat link</button>
     <button id="share-close" type="button">Tutup</button>
+  </div>
+</dialog>
+<dialog id="custom-dialog">
+  <h3 id="custom-title"></h3>
+  <ul id="custom-list"></ul>
+  <h4 id="custom-form-title">Tambah perintah</h4>
+  <label>Nama <input id="custom-name" maxlength="60"></label>
+  <label>Perintah (dijalankan lewat shell) <input id="custom-command" maxlength="2000" autocomplete="off"></label>
+  <label>Password (wajib untuk tambah/ubah/hapus) <input id="custom-password" type="password" autocomplete="current-password"></label>
+  <p id="custom-msg" class="warn" role="status"></p>
+  <div class="row">
+    <button id="custom-save" type="button">Simpan</button>
+    <button id="custom-cancel-edit" type="button" hidden>Batal ubah</button>
+    <button id="custom-close" type="button">Tutup</button>
   </div>
 </dialog>
 <script src="/app.js"></script>

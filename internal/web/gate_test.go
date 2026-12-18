@@ -30,6 +30,10 @@ type gateEnv struct {
 	mu     sync.Mutex
 	scan   []discover.Listener
 	probes map[int]string
+	run    *fakeRunner
+	cfg    config.Config
+	st     *store.Store
+	root   string
 }
 
 func newGate(t *testing.T) *gateEnv {
@@ -64,7 +68,14 @@ func newGate(t *testing.T) *gateEnv {
 	e.svc = links.New(st, probe, cfg.PortAllowed, now)
 	e.auth = ownerauth.New(hash, gateSecret, now)
 	scan := func(context.Context) ([]discover.Listener, error) { return e.scan, nil }
-	e.h = Gate(cfg, e.auth, e.svc, scan)
+	e.st = st
+	e.run = newFakeRunner()
+	e.root = t.TempDir()
+	cfg.ProjectsRoot = e.root
+	cfg.ExcludeDirs = []string{".wt"}
+	cfg.MaxRunning = 8
+	e.cfg = cfg
+	e.h = Gate(cfg, e.auth, e.svc, scan, e.run, st)
 	return e
 }
 

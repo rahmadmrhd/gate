@@ -52,7 +52,15 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS project_ports (
 	project TEXT    NOT NULL UNIQUE,
 	port    INTEGER NOT NULL UNIQUE
-);`
+);
+CREATE TABLE IF NOT EXISTS custom_commands (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	project    TEXT    NOT NULL,
+	name       TEXT    NOT NULL,
+	command    TEXT    NOT NULL,
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS custom_commands_project ON custom_commands(project);`
 
 // Open membuka (dan membuat skema bila belum ada) database di path.
 // ":memory:" didukung untuk tes.
@@ -233,4 +241,77 @@ func (s *Store) SetPort(ctx context.Context, project string, port int) error {
 		`INSERT INTO project_ports (project, port) VALUES (?, ?)
 		 ON CONFLICT(project) DO UPDATE SET port = excluded.port`, project, port)
 	return err
+}
+
+// CustomCommand adalah perintah shell buatan pemilik untuk satu project (nama folder).
+type CustomCommand struct {
+	ID                     int64
+	Project, Name, Command string
+}
+
+// AddCustom menyimpan custom command baru dan mengembalikan ID-nya.
+func (s *Store) AddCustom(ctx context.Context, project, name, command string) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO custom_commands (project, name, command, created_at) VALUES (?, ?, ?, ?)`,
+		project, name, command, unix(time.Now()))
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// UpdateCustom mengubah nama dan perintah. ErrNotFound bila id tidak ada.
+func (s *Store) UpdateCustom(ctx context.Context, id int64, name, command string) error {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE custom_commands SET name = ?, command = ? WHERE id = ?`, name, command, id)
+	return affectedOrNotFound(res, err)
+}
+
+// DeleteCustom menghapus satu custom command. ErrNotFound bila id tidak ada.
+func (s *Store) DeleteCustom(ctx context.Context, id int64) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM custom_commands WHERE id = ?`, id)
+	return affectedOrNotFound(res, err)
+}
+
+func affectedOrNotFound(res sql.Result, err error) error {
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// ListCustom mendaftar custom command satu project, urut pembuatan.
+func (s *Store) ListCustom(ctx context.Context, project string) ([]CustomCommand, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, project, name, command FROM custom_commands WHERE project = ? ORDER BY id`, project)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CustomCommand
+	for rows.Next() {
+		var c CustomCommand
+		if err := rows.Scan(&c.ID, &c.Project, &c.Name, &c.Command); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// CustomByID mengambil satu custom command. ErrNotFound bila tidak ada.
+func (s *Store) CustomByID(ctx context.Context, id int64) (CustomCommand, error) {
+	var c CustomCommand
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, project, name, command FROM custom_commands WHERE id = ?`, id).
+		Scan(&c.ID, &c.Project, &c.Name, &c.Command)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CustomCommand{}, ErrNotFound
+	}
+	return c, err
 }

@@ -2,6 +2,8 @@
 // Semua data dari server dirender dengan textContent (tanpa menyisipkan HTML mentah).
 
 const $ = (id) => document.getElementById(id);
+const POLL_MS = 3000;
+const MAX_LOG_LINES = 1000;
 
 function setMsg(text) { $('msg').textContent = text || ''; }
 
@@ -29,50 +31,141 @@ function el(tag, text, cls) {
   return e;
 }
 
-function button(text, onClick, cls) {
+function button(text, onClick, cls, disabled) {
   const b = el('button', text, cls);
   b.type = 'button';
+  b.disabled = !!disabled;
   b.addEventListener('click', onClick);
   return b;
 }
 
 function showLogin() {
+  closeLog();
   $('app').hidden = true;
   $('login').hidden = false;
 }
 
+// ---- daftar folder ----
+let folders = [];
+const chosen = {}; // nama folder -> id perintah yang dipilih (bertahan antar refresh)
+let refreshing = false;
+
 async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
   try {
-    const projects = await api('GET', '/api/projects');
-    const links = await api('GET', '/api/links');
+    const [list, links] = await Promise.all([api('GET', '/api/folders'), api('GET', '/api/links')]);
+    folders = list;
     $('login').hidden = true;
     $('app').hidden = false;
-    renderProjects(projects);
+    renderFolders();
     renderLinks(links);
+    if ($('custom-dialog').open) renderCustomList();
+  } catch (e) {
+    if (e.status === 401) showLogin(); else setMsg(e.message);
+  } finally {
+    refreshing = false;
+  }
+}
+
+// Polling hanya saat tab terlihat dan sudah login.
+setInterval(() => {
+  if (document.visibilityState === 'visible' && !$('app').hidden && !$('share-dialog').open) refresh();
+}, POLL_MS);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && !$('app').hidden) refresh();
+});
+
+function stateBadge(f) {
+  return el('span', f.state, 'badge ' + f.state);
+}
+
+function renderFolders() {
+  const ul = $('projects');
+  // Jangan menutup dropdown perintah yang sedang dipilih pengguna.
+  if (document.activeElement && document.activeElement.tagName === 'SELECT' && ul.contains(document.activeElement)) return;
+  ul.replaceChildren();
+  if (folders.length === 0) ul.append(el('li', 'Tidak ada project atau server dev.'));
+  for (const f of folders) ul.append(f.external ? externalRow(f) : folderRow(f));
+}
+
+function externalRow(f) {
+  const li = el('li', undefined, 'wrap');
+  const info = el('div', undefined, 'grow');
+  info.append(el('strong', f.name), document.createTextNode(' '), el('span', 'manual', 'tag'),
+    el('small', ':' + f.port + (f.cmd ? ' · ' + f.cmd : '')));
+  li.append(info, actionsFor(f.name, f.port, true));
+  return li;
+}
+
+function actionsFor(name, port, enabled) {
+  const box = el('div', undefined, 'actions');
+  box.append(
+    button('Buka', () => openProject(port), undefined, !enabled),
+    button('Bagikan', () => openShare(name, port), undefined, !enabled),
+    button('Cabut semua akses', () => revokeAll(port), 'danger', !enabled),
+  );
+  return box;
+}
+
+function folderRow(f) {
+  const li = el('li', undefined, 'wrap');
+  const info = el('div', undefined, 'grow');
+  const head = el('div');
+  head.append(el('strong', f.name), document.createTextNode(' '), stateBadge(f));
+  info.append(head);
+  const bits = [];
+  if (f.port) bits.push(':' + f.port);
+  if (f.note) bits.push(f.note);
+  if (f.state === 'blocked') bits.push('bind terblokir: server harus listen di 127.0.0.1, bukan 0.0.0.0 atau ::1');
+  if (f.exitErr) bits.push('berhenti: ' + f.exitErr);
+  if (bits.length) info.append(el('small', bits.join(' · ')));
+  li.append(info);
+
+  const cmds = f.commands || [];
+  const active = f.state === 'starting' || f.state === 'running' || f.state === 'blocked';
+  const box = el('div', undefined, 'actions');
+  if (!cmds.find((c) => c.id === chosen[f.name])) chosen[f.name] = cmds.length ? cmds[0].id : '';
+  let sel = null;
+  if (cmds.length > 1) {
+    sel = el('select');
+    for (const c of cmds) {
+      const o = el('option', (c.custom ? '[custom] ' : '') + c.label);
+      o.value = c.id;
+      sel.append(o);
+    }
+    sel.value = chosen[f.name];
+    sel.addEventListener('change', () => { chosen[f.name] = sel.value; });
+    box.append(sel);
+  } else if (cmds.length === 1) {
+    box.append(el('span', cmds[0].label, 'tag'));
+  }
+  const hasCmd = cmds.length > 0;
+  box.append(
+    button('Jalankan', () => folderAction(f.name, 'start', { commandId: chosen[f.name] }), undefined, active || !hasCmd),
+    button('Stop', () => folderAction(f.name, 'stop', {}), 'danger', !active),
+    button('Restart', () => folderAction(f.name, 'restart', { commandId: chosen[f.name] }), undefined, !hasCmd || f.state === 'stopped'),
+    button('Log', () => openLog(f.name)),
+    button('Perintah custom', () => openCustom(f.name)),
+  );
+  li.append(box);
+  const share = actionsFor(f.name, f.port, f.state === 'running');
+  li.append(share);
+  return li;
+}
+
+async function folderAction(name, action, body) {
+  setMsg('');
+  try {
+    await api('POST', '/api/folders/' + encodeURIComponent(name) + '/' + action, body);
   } catch (e) {
     if (e.status === 401) { showLogin(); return; }
     setMsg(e.message);
   }
+  refresh();
 }
 
-function renderProjects(list) {
-  const ul = $('projects');
-  ul.replaceChildren();
-  if (list.length === 0) ul.append(el('li', 'Tidak ada server dev yang berjalan.'));
-  for (const p of list) {
-    const li = el('li');
-    const info = el('div', undefined, 'grow');
-    info.append(el('strong', p.name), el('small', ':' + p.port + (p.cmd ? ' · ' + p.cmd : '')));
-    li.append(
-      info,
-      button('Buka', () => openProject(p.port)),
-      button('Bagikan', () => openShare(p)),
-      button('Cabut semua akses', () => revokeAll(p.port), 'danger'),
-    );
-    ul.append(li);
-  }
-}
-
+// ---- link aktif ----
 function renderLinks(list) {
   const ul = $('links');
   ul.replaceChildren();
@@ -117,9 +210,9 @@ async function revokeAll(port) {
 // ---- dialog bagikan ----
 let sharePort = 0;
 
-function openShare(p) {
-  sharePort = p.port;
-  $('share-title').textContent = 'Bagikan ' + p.name + ' (:' + p.port + ')';
+function openShare(name, port) {
+  sharePort = port;
+  $('share-title').textContent = 'Bagikan ' + name + ' (:' + port + ')';
   $('share-label').value = '';
   $('share-url').value = '';
   $('share-result').hidden = true;
@@ -145,6 +238,110 @@ $('share-copy').addEventListener('click', async () => {
 // URL dihapus dari DOM saat dialog ditutup: hanya tampil sekali.
 $('share-dialog').addEventListener('close', () => { $('share-url').value = ''; });
 $('share-close').addEventListener('click', () => $('share-dialog').close());
+
+// ---- log (SSE) ----
+let logSource = null;
+
+function closeLog() {
+  if (logSource) { logSource.close(); logSource = null; }
+  $('log-panel').hidden = true;
+}
+
+function openLog(name) {
+  closeLog();
+  const out = $('log-out');
+  out.replaceChildren();
+  $('log-title').textContent = 'Log: ' + name;
+  $('log-panel').hidden = false;
+  const es = new EventSource('/api/folders/' + encodeURIComponent(name) + '/log');
+  logSource = es;
+  es.onmessage = (ev) => {
+    const near = out.scrollHeight - out.scrollTop - out.clientHeight < 40;
+    let line;
+    try { line = JSON.parse(ev.data); } catch (_) { return; }
+    out.append(el('div', String(line)));
+    while (out.childNodes.length > MAX_LOG_LINES) out.removeChild(out.firstChild);
+    if (near) out.scrollTop = out.scrollHeight;
+  };
+  es.onerror = () => {
+    // EventSource mencoba sambung ulang terus (termasuk saat sesi habis); hentikan dan beri tahu.
+    if (logSource === es) { es.close(); logSource = null; out.append(el('div', '[log terputus: klik Log untuk menyambung ulang]')); }
+  };
+}
+
+$('log-close').addEventListener('click', closeLog);
+
+// ---- dialog custom command ----
+let customFolder = '';
+let editingId = null; // id numerik custom yang sedang diubah, atau null (tambah)
+
+function openCustom(name) {
+  customFolder = name;
+  resetCustomForm();
+  $('custom-title').textContent = 'Perintah custom: ' + name;
+  $('custom-msg').textContent = '';
+  renderCustomList();
+  $('custom-dialog').showModal();
+}
+
+function resetCustomForm() {
+  editingId = null;
+  $('custom-name').value = '';
+  $('custom-command').value = '';
+  $('custom-password').value = '';
+  $('custom-form-title').textContent = 'Tambah perintah';
+  $('custom-cancel-edit').hidden = true;
+}
+
+function renderCustomList() {
+  const ul = $('custom-list');
+  ul.replaceChildren();
+  const f = folders.find((x) => !x.external && x.name === customFolder);
+  const list = ((f && f.commands) || []).filter((c) => c.custom);
+  if (list.length === 0) ul.append(el('li', 'Belum ada perintah custom.'));
+  for (const c of list) {
+    const n = c.id.slice('custom:'.length);
+    const li = el('li');
+    const info = el('div', undefined, 'grow');
+    info.append(el('strong', c.label), el('small', c.command || ''));
+    li.append(
+      info,
+      button('Ubah', () => {
+        editingId = n;
+        $('custom-name').value = c.label;
+        $('custom-command').value = c.command || '';
+        $('custom-form-title').textContent = 'Ubah perintah';
+        $('custom-cancel-edit').hidden = false;
+      }),
+      button('Hapus', () => customSubmit('DELETE', '/api/custom/' + n, {}), 'danger'),
+    );
+    ul.append(li);
+  }
+}
+
+async function customSubmit(method, path, body) {
+  const pw = $('custom-password').value;
+  if (!pw) { $('custom-msg').textContent = 'Isi password dulu.'; return; }
+  $('custom-msg').textContent = '';
+  try {
+    await api(method, path, Object.assign({}, body, { password: pw }));
+    resetCustomForm();
+    await refresh();
+    renderCustomList();
+  } catch (e) {
+    $('custom-msg').textContent = e.message;
+    $('custom-password').value = '';
+  }
+}
+
+$('custom-save').addEventListener('click', () => {
+  const body = { name: $('custom-name').value, command: $('custom-command').value };
+  if (editingId) customSubmit('PUT', '/api/custom/' + editingId, body);
+  else customSubmit('POST', '/api/folders/' + encodeURIComponent(customFolder) + '/custom', body);
+});
+$('custom-cancel-edit').addEventListener('click', resetCustomForm);
+$('custom-close').addEventListener('click', () => $('custom-dialog').close());
+$('custom-dialog').addEventListener('close', () => { $('custom-password').value = ''; });
 
 // ---- login / logout ----
 $('login-form').addEventListener('submit', async (ev) => {

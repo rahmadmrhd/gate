@@ -2,6 +2,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"devgate/internal/ownerauth"
 )
 
 type Config struct {
@@ -41,14 +44,26 @@ func Load(path string) (Config, error) {
 	if err != nil {
 		return c, err
 	}
-	if err := json.Unmarshal(b, &c); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields() // salah ketik nama field harus ketahuan, bukan diam-diam diabaikan
+	if err := dec.Decode(&c); err != nil {
 		return c, fmt.Errorf("config tidak valid: %w", err)
 	}
 	if c.Domain == "" || c.PasswordHash == "" || c.TOTPSecret == "" {
 		return c, errors.New("config: domain, password_hash, dan totp_secret wajib diisi")
 	}
+	if !ownerauth.ValidHash(c.PasswordHash) {
+		return c, errors.New("config: password_hash bukan hash argon2id yang sah (buat dengan `gate hash-password`)")
+	}
+	if !ownerauth.ValidSecret(c.TOTPSecret) {
+		return c, errors.New("config: totp_secret bukan base32 yang sah")
+	}
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:8787"
+	}
+	listenPort, err := loopbackPort(c.Listen)
+	if err != nil {
+		return c, err
 	}
 	if c.GateHost == "" {
 		c.GateHost = "gate." + c.Domain
@@ -65,6 +80,12 @@ func Load(path string) (Config, error) {
 	if c.MaxRunning == 0 {
 		c.MaxRunning = 8
 	}
+	if c.PortMin < 1 || c.PortMax > 65535 || c.PortMin > c.PortMax {
+		return c, fmt.Errorf("config: port_min/port_max harus 1 <= port_min <= port_max <= 65535 (dapat %d..%d)", c.PortMin, c.PortMax)
+	}
+	if c.MaxRunning < 1 {
+		return c, errors.New("config: max_running harus >= 1")
+	}
 	if c.ExcludeDirs == nil {
 		c.ExcludeDirs = []string{".wt"}
 	}
@@ -74,17 +95,31 @@ func Load(path string) (Config, error) {
 	if c.AccessCookie == "" {
 		c.AccessCookie = "gate_s"
 	}
-	if c.Blocklist == nil {
-		c.Blocklist = append([]int(nil), defaultBlocklist...)
-	}
-	// port gate sendiri selalu terblokir
-	if _, ps, err := net.SplitHostPort(c.Listen); err == nil {
-		if p, err := strconv.Atoi(ps); err == nil {
-			c.Blocklist = append(c.Blocklist, p)
+	// blocklist config digabung dengan bawaan (tidak menggantinya) dan port gate sendiri; tanpa duplikat.
+	merged := make([]int, 0, len(defaultBlocklist)+len(c.Blocklist)+1)
+	seen := map[int]bool{}
+	for _, p := range append(append(append([]int(nil), defaultBlocklist...), c.Blocklist...), listenPort) {
+		if !seen[p] {
+			seen[p] = true
+			merged = append(merged, p)
 		}
 	}
+	c.Blocklist = merged
 	c.hostRe = hostRegexp(c.Domain)
 	return c, nil
+}
+
+// loopbackPort memastikan listen persis 127.0.0.1:<port> (gate hanya boleh di loopback; nginx yang menghadap publik).
+func loopbackPort(listen string) (int, error) {
+	host, ps, err := net.SplitHostPort(listen)
+	if err != nil || host != "127.0.0.1" {
+		return 0, fmt.Errorf("config: listen %q harus 127.0.0.1:<port>; auth service hanya boleh di loopback", listen)
+	}
+	p, err := strconv.ParseUint(ps, 10, 16)
+	if err != nil || p == 0 {
+		return 0, fmt.Errorf("config: port listen %q tidak valid (1..65535)", ps)
+	}
+	return int(p), nil
 }
 
 func hostRegexp(domain string) *regexp.Regexp {
@@ -92,15 +127,22 @@ func hostRegexp(domain string) *regexp.Regexp {
 }
 
 // PortFromHost mengambil port dari host `PORT-dev.<Domain>` (tanpa membedakan
-// huruf besar/kecil, suffix `:port` dibuang). Selain itu false.
+// huruf besar/kecil, suffix `:port` dibuang, port itu harus angka 1..65535). Selain itu false.
 func (c Config) PortFromHost(host string) (int, bool) {
 	re := c.hostRe
 	if re == nil { // Config dibuat tanpa Load (mis. di tes)
 		re = hostRegexp(c.Domain)
 	}
 	h := strings.ToLower(host)
-	if i := strings.LastIndexByte(h, ':'); i >= 0 {
-		h = h[:i]
+	if strings.Contains(h, ":") {
+		hh, ps, err := net.SplitHostPort(h)
+		if err != nil {
+			return 0, false
+		}
+		if n, err := strconv.ParseUint(ps, 10, 16); err != nil || n == 0 {
+			return 0, false
+		}
+		h = hh
 	}
 	m := re.FindStringSubmatch(h)
 	if m == nil {

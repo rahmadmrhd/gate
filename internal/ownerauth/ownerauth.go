@@ -2,6 +2,7 @@
 package ownerauth
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha1"
@@ -11,6 +12,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log/slog"
+	"net"
 	"strings"
 	"sync"
 	"time"
@@ -41,6 +44,58 @@ const (
 	argonSaltLen = 16
 )
 
+var (
+	// argonSlots membatasi verifikasi argon2 yang jalan bersamaan (tiap satu ~32 MiB),
+	// supaya banjir login tidak menghabiskan memori/CPU VPS.
+	argonSlots = make(chan struct{}, 2)
+	// slotWait: lama menunggu slot sebelum menyerah dengan ErrRateLimited (var supaya bisa dipercepat di tes).
+	slotWait = 2 * time.Second
+)
+
+// acquireSlot menunggu slot verifikasi argon2; false bila tidak dapat dalam slotWait.
+func acquireSlot() bool {
+	select {
+	case argonSlots <- struct{}{}:
+		return true
+	default:
+	}
+	tm := time.NewTimer(slotWait)
+	defer tm.Stop()
+	select {
+	case argonSlots <- struct{}{}:
+		return true
+	case <-tm.C:
+		return false
+	}
+}
+
+func releaseSlot() { <-argonSlots }
+
+// verifyLimited menjalankan Verify di bawah batas slot; ok=false bila slot tidak didapat.
+func verifyLimited(hash, pw string) (match, ok bool) {
+	if !acquireSlot() {
+		return false, false
+	}
+	defer releaseSlot()
+	return Verify(hash, pw), true
+}
+
+// LimitKey menyeragamkan IP untuk batas percobaan: IPv4 apa adanya, IPv6 dipotong ke prefix /64
+// (satu pengguna IPv6 biasa memegang seluruh /64, jadi per-alamat mudah dilewati). Bukan IP -> apa adanya.
+func LimitKey(ip string) string {
+	p := net.ParseIP(ip)
+	if p == nil {
+		return ip
+	}
+	if v4 := p.To4(); v4 != nil {
+		if strings.Contains(ip, ":") { // bentuk ::ffff:a.b.c.d disamakan dengan IPv4 biasa
+			return v4.String()
+		}
+		return ip
+	}
+	return p.Mask(net.CIDRMask(64, 128)).String()
+}
+
 // HashPassword membuat hash argon2id ter-encode (format PHC):
 // $argon2id$v=19$m=...,t=...,p=...$salt$hash
 func HashPassword(pw string) (string, error) {
@@ -53,31 +108,49 @@ func HashPassword(pw string) (string, error) {
 		base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key)), nil
 }
 
-// Verify mencocokkan password dengan hash ter-encode. Hash rusak -> false.
-func Verify(hash, pw string) bool {
+// parseHash menguraikan hash PHC argon2id dan memeriksa batas parameternya, tanpa menghitung argon2.
+func parseHash(hash string) (m, t uint32, p uint8, salt, want []byte, ok bool) {
 	parts := strings.Split(hash, "$")
 	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {
-		return false
+		return
 	}
 	var version int
 	if n, err := fmt.Sscanf(parts[2], "v=%d", &version); n != 1 || err != nil || version != argon2.Version {
-		return false
+		return
 	}
-	var m, t uint32
-	var p uint8
 	if n, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &m, &t, &p); n != 3 || err != nil {
-		return false
+		return
 	}
 	// Batas waras supaya hash rusak tidak menghabiskan memori/CPU.
 	if m == 0 || m > 1<<20 || t == 0 || t > 20 || p == 0 {
-		return false
+		return
 	}
-	salt, err := base64.RawStdEncoding.DecodeString(parts[4])
-	if err != nil || len(salt) == 0 {
-		return false
+	var err error
+	if salt, err = base64.RawStdEncoding.DecodeString(parts[4]); err != nil || len(salt) == 0 {
+		return
 	}
-	want, err := base64.RawStdEncoding.DecodeString(parts[5])
-	if err != nil || len(want) == 0 {
+	if want, err = base64.RawStdEncoding.DecodeString(parts[5]); err != nil || len(want) == 0 {
+		return
+	}
+	return m, t, p, salt, want, true
+}
+
+// ValidHash: hash berformat argon2id yang sah dengan parameter dalam batas (tanpa menghitung argon2).
+func ValidHash(hash string) bool {
+	_, _, _, _, _, ok := parseHash(hash)
+	return ok
+}
+
+// ValidSecret: secret TOTP base32 yang bisa dibaca.
+func ValidSecret(s string) bool {
+	_, ok := decodeSecret(s)
+	return ok
+}
+
+// Verify mencocokkan password dengan hash ter-encode. Hash rusak -> false.
+func Verify(hash, pw string) bool {
+	m, t, p, salt, want, ok := parseHash(hash)
+	if !ok {
 		return false
 	}
 	got := argon2.IDKey([]byte(pw), salt, t, m, p, uint32(len(want)))
@@ -117,6 +190,14 @@ func TOTPCode(secretBase32 string, t time.Time) string {
 	return hotp(key, uint64(stepOf(t)))
 }
 
+// StepStore menyimpan langkah TOTP terakhir yang terpakai, supaya anti-replay tahan restart.
+type StepStore interface {
+	LastTOTPStep(ctx context.Context) (int64, error)
+	SetLastTOTPStep(ctx context.Context, step int64) error
+}
+
+const stepStoreTimeout = 3 * time.Second
+
 // Auth menyimpan sesi pemilik dan catatan percobaan gagal.
 // shortcut: sesi in-memory, login ulang setelah restart; simpan ke SQLite bila perlu
 type Auth struct {
@@ -124,10 +205,32 @@ type Auth struct {
 	key  []byte // kosong bila secret TOTP rusak: login selalu gagal
 	now  func() time.Time
 
-	mu       sync.Mutex
-	sessions map[string]time.Time   // hash ID sesi -> kedaluwarsa
-	attempts map[string][]time.Time // IP -> waktu percobaan dalam jendela
-	lastStep int64                  // langkah TOTP terakhir yang terpakai
+	mu        sync.Mutex
+	sessions  map[string]time.Time   // hash ID sesi -> kedaluwarsa
+	attempts  map[string][]time.Time // IP -> waktu percobaan dalam jendela
+	lastStep  int64                  // langkah TOTP terakhir yang terpakai
+	steps     StepStore              // opsional; nil = hanya di memori
+	lastSweep time.Time              // terakhir attempts dibersihkan
+}
+
+// WithStepStore memasang penyimpanan langkah TOTP dan memuat langkah terakhir darinya.
+// Galat muat dianggap -1 (dicatat); galat simpan saat login hanya dicatat.
+func (a *Auth) WithStepStore(s StepStore) *Auth {
+	if s == nil {
+		return a
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), stepStoreTimeout)
+	defer cancel()
+	step, err := s.LastTOTPStep(ctx)
+	if err != nil {
+		slog.Warn("ownerauth: gagal memuat langkah TOTP terakhir", "err", err)
+		step = -1
+	}
+	a.mu.Lock()
+	a.steps = s
+	a.lastStep = step
+	a.mu.Unlock()
+	return a
 }
 
 // New membuat Auth. Secret TOTP yang rusak/kosong membuat Login selalu gagal (tidak pernah turun ke password saja).
@@ -149,6 +252,15 @@ func (a *Auth) reserve(ip string) (time.Time, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.now()
+	// Buang entri yang jendelanya sudah habis supaya map tidak tumbuh tanpa batas.
+	if d := now.Sub(a.lastSweep); d >= time.Minute || (len(a.attempts) > 1000 && d >= time.Second) {
+		for k, list := range a.attempts {
+			if len(list) == 0 || now.Sub(list[len(list)-1]) >= failureWindow {
+				delete(a.attempts, k)
+			}
+		}
+		a.lastSweep = now
+	}
 	recent := a.attempts[ip][:0]
 	for _, t := range a.attempts[ip] {
 		if now.Sub(t) < failureWindow {
@@ -181,11 +293,19 @@ func (a *Auth) release(ip string, at time.Time) {
 
 // CheckPassword memverifikasi password saja (step-up custom command). Berbagi batas percobaan per IP dengan Login.
 func (a *Auth) CheckPassword(ip, password string) error {
+	ip = LimitKey(ip)
 	at, err := a.reserve(ip)
 	if err != nil {
 		return err
 	}
-	if !Verify(a.hash, password) {
+	match, ok := verifyLimited(a.hash, password)
+	if !ok { // tidak sempat diverifikasi: bukan kegagalan pengguna, jangan dihitung
+		a.mu.Lock()
+		a.release(ip, at)
+		a.mu.Unlock()
+		return ErrRateLimited
+	}
+	if !match {
 		return ErrBadCredentials
 	}
 	a.mu.Lock()
@@ -197,11 +317,18 @@ func (a *Auth) CheckPassword(ip, password string) error {
 // Login memeriksa password dan kode TOTP, lalu membuat sesi 24 jam.
 // Kegagalan salah satu faktor dihitung ke batas percobaan IP; kode dari langkah yang sudah dipakai ditolak.
 func (a *Auth) Login(ip, password, totp string) (string, error) {
+	ip = LimitKey(ip)
 	at, err := a.reserve(ip)
 	if err != nil {
 		return "", err
 	}
-	pwOK := Verify(a.hash, password) // selalu dihitung: waktu tidak membocorkan faktor mana yang salah
+	pwOK, ok := verifyLimited(a.hash, password) // selalu dihitung: waktu tidak membocorkan faktor mana yang salah
+	if !ok {
+		a.mu.Lock()
+		a.release(ip, at)
+		a.mu.Unlock()
+		return "", ErrRateLimited
+	}
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -215,6 +342,13 @@ func (a *Auth) Login(ip, password, totp string) (string, error) {
 		return "", err
 	}
 	a.lastStep = step
+	if a.steps != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), stepStoreTimeout)
+		if err := a.steps.SetLastTOTPStep(ctx, step); err != nil {
+			slog.Warn("ownerauth: gagal menyimpan langkah TOTP", "err", err)
+		}
+		cancel()
+	}
 	a.release(ip, at)
 	now := a.now()
 	for h, exp := range a.sessions { // buang sesi kedaluwarsa agar map tidak membengkak

@@ -3,8 +3,22 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"devgate/internal/ownerauth"
 )
+
+const testSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+
+// testHash: hash argon2id sah secara format (tidak perlu cocok dengan password apa pun).
+const testHash = "$argon2id$v=19$m=32768,t=3,p=2$c2FsdHNhbHRzYWx0$aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNoaGFzaGhhc2g"
+
+// cfgJSON membuat JSON config sah dengan field tambahan/penimpa dari extra (potongan `"k":v`).
+func cfgJSON(extra ...string) string {
+	parts := append([]string{`"domain":"x.com"`, `"password_hash":"` + testHash + `"`, `"totp_secret":"` + testSecret + `"`}, extra...)
+	return "{" + strings.Join(parts, ",") + "}"
+}
 
 func testCfg() Config {
 	return Config{Domain: "x.com", PortMin: 3000, PortMax: 9999, Blocklist: []int{5432}}
@@ -66,7 +80,7 @@ func TestLoadRejectsMissingDomain(t *testing.T) {
 }
 
 func TestLoadRejectsMissingSecrets(t *testing.T) {
-	for _, b := range []string{`{"domain":"x.com","totp_secret":"s"}`, `{"domain":"x.com","password_hash":"h"}`} {
+	for _, b := range []string{`{"domain":"x.com","totp_secret":"` + testSecret + `"}`, `{"domain":"x.com","password_hash":"` + testHash + `"}`} {
 		if _, err := Load(write(t, b)); err == nil {
 			t.Errorf("harusnya error: %s", b)
 		}
@@ -74,7 +88,7 @@ func TestLoadRejectsMissingSecrets(t *testing.T) {
 }
 
 func TestLoadDefaults(t *testing.T) {
-	c, err := Load(write(t, `{"domain":"x.com","password_hash":"h","totp_secret":"s","listen":"127.0.0.1:9090"}`))
+	c, err := Load(write(t, cfgJSON(`"listen":"127.0.0.1:9090"`)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,5 +102,70 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if p, ok := c.PortFromHost("4000-dev.x.com"); !ok || p != 4000 {
 		t.Error("PortFromHost lewat Load gagal")
+	}
+}
+
+func TestLoadRejectsUnknownField(t *testing.T) {
+	if _, err := Load(write(t, cfgJSON(`"port_mn":3000`))); err == nil {
+		t.Fatal("field tak dikenal harus galat")
+	}
+}
+
+func TestLoadListenMustBeLoopback(t *testing.T) {
+	for _, l := range []string{"0.0.0.0:8787", ":8787", "localhost:8787", "127.0.0.2:8787", "[::1]:8787", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:99999", "127.0.0.1:abc", "127.0.0.1:+80"} {
+		if _, err := Load(write(t, cfgJSON(`"listen":"`+l+`"`))); err == nil {
+			t.Errorf("listen %q harus galat", l)
+		}
+	}
+	if _, err := Load(write(t, cfgJSON(`"listen":"127.0.0.1:8787"`))); err != nil {
+		t.Errorf("listen loopback sah ditolak: %v", err)
+	}
+}
+
+func TestLoadRangeAndMaxRunning(t *testing.T) {
+	for _, extra := range []string{`"port_min":-1`, `"port_max":65536`, `"port_min":5000,"port_max":4000`, `"max_running":-1`, `"port_max":-5`} {
+		if _, err := Load(write(t, cfgJSON(extra))); err == nil {
+			t.Errorf("%s harus galat", extra)
+		}
+	}
+	c, err := Load(write(t, cfgJSON(`"port_min":1,"port_max":65535,"max_running":1`)))
+	if err != nil || c.PortMin != 1 || c.PortMax != 65535 || c.MaxRunning != 1 {
+		t.Errorf("batas sah ditolak: %v %+v", err, c)
+	}
+}
+
+func TestLoadValidatesSecrets(t *testing.T) {
+	bad := []string{
+		`{"domain":"x.com","password_hash":"h","totp_secret":"` + testSecret + `"}`,
+		`{"domain":"x.com","password_hash":"` + testHash + `","totp_secret":"!!!"}`,
+	}
+	for _, b := range bad {
+		if _, err := Load(write(t, b)); err == nil {
+			t.Errorf("harus galat: %s", b)
+		}
+	}
+	// hash asli buatan HashPassword juga lolos
+	h, _ := ownerauth.HashPassword("x")
+	if _, err := Load(write(t, `{"domain":"x.com","password_hash":"`+h+`","totp_secret":"`+testSecret+`"}`)); err != nil {
+		t.Errorf("hash asli ditolak: %v", err)
+	}
+}
+
+func TestLoadBlocklistMergedWithDefault(t *testing.T) {
+	c, err := Load(write(t, cfgJSON(`"blocklist":[3000,22,3000]`, `"listen":"127.0.0.1:9090"`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []int{3000, 22, 3306, 6379, 9090} {
+		if c.PortAllowed(p) {
+			t.Errorf("port %d harus terblokir", p)
+		}
+	}
+	seen := map[int]bool{}
+	for _, p := range c.Blocklist {
+		if seen[p] {
+			t.Errorf("duplikat %d di %v", p, c.Blocklist)
+		}
+		seen[p] = true
 	}
 }

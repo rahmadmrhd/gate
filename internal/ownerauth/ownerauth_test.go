@@ -1,6 +1,9 @@
 package ownerauth
 
 import (
+	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -262,5 +265,187 @@ func TestParallelAttemptsRespectLimit(t *testing.T) {
 	wg.Wait()
 	if bad != 5 {
 		t.Fatalf("hanya 5 percobaan boleh diproses, dapat %d", bad)
+	}
+}
+
+func TestLimitKey(t *testing.T) {
+	for in, want := range map[string]string{
+		"1.2.3.4":                 "1.2.3.4",
+		"::ffff:1.2.3.4":          "1.2.3.4",
+		"2001:db8:1:2:aaaa::1":    "2001:db8:1:2::",
+		"2001:db8:1:2:bbbb:c:d:e": "2001:db8:1:2::",
+		"2001:db8:1:3::1":         "2001:db8:1:3::",
+		"bukan-ip":                "bukan-ip",
+		"":                        "",
+	} {
+		if got := LimitKey(in); got != want {
+			t.Errorf("LimitKey(%q) = %q; mau %q", in, got, want)
+		}
+	}
+}
+
+func TestIPv6SamePrefixSharesLimit(t *testing.T) {
+	a, c := newTestAuth(t)
+	for i := 0; i < 5; i++ {
+		ip := fmt.Sprintf("2001:db8:1:2::%x", i+1) // alamat beda, prefix /64 sama
+		if _, err := a.Login(ip, "salah", "000000"); err != ErrBadCredentials {
+			t.Fatalf("percobaan %d: %v", i+1, err)
+		}
+	}
+	code := TOTPCode(rfcSecret, c.now())
+	if _, err := a.Login("2001:db8:1:2:ffff::9", "rahasia", code); err != ErrRateLimited {
+		t.Fatalf("prefix sama harus terkunci: %v", err)
+	}
+	if _, err := a.Login("2001:db8:1:3::1", "rahasia", code); err != nil {
+		t.Fatalf("prefix lain terkena: %v", err)
+	}
+}
+
+// penuhiSlot mengisi semua slot argon dan mempersingkat waktu tunggu selama tes.
+func penuhiSlot(t *testing.T) (lepas func()) {
+	t.Helper()
+	oldWait := slotWait
+	slotWait = 20 * time.Millisecond
+	for i := 0; i < cap(argonSlots); i++ {
+		argonSlots <- struct{}{}
+	}
+	var once sync.Once
+	lepas = func() {
+		once.Do(func() {
+			for i := 0; i < cap(argonSlots); i++ {
+				<-argonSlots
+			}
+		})
+	}
+	t.Cleanup(func() { lepas(); slotWait = oldWait })
+	return lepas
+}
+
+func TestArgonSlotsFullRateLimitedWithoutConsumingAttempts(t *testing.T) {
+	a, c := newTestAuth(t)
+	lepas := penuhiSlot(t)
+	code := TOTPCode(rfcSecret, c.now())
+	for i := 0; i < 8; i++ { // lebih dari batas 5: percobaan yang tak sempat diverifikasi tidak dihitung
+		if _, err := a.Login("1.1.1.1", "rahasia", code); err != ErrRateLimited {
+			t.Fatalf("Login slot penuh: %v", err)
+		}
+		if err := a.CheckPassword("1.1.1.1", "rahasia"); err != ErrRateLimited {
+			t.Fatalf("CheckPassword slot penuh: %v", err)
+		}
+	}
+	lepas()
+	if _, err := a.Login("1.1.1.1", "rahasia", code); err != nil {
+		t.Fatalf("setelah slot lega: %v", err)
+	}
+	if len(a.attempts) != 0 {
+		t.Fatalf("attempts harus bersih: %v", a.attempts)
+	}
+}
+
+func TestAttemptsMapPruned(t *testing.T) {
+	a, c := newTestAuth(t)
+	a.mu.Lock()
+	for i := 0; i < 1500; i++ {
+		a.attempts[fmt.Sprintf("ip-%d", i)] = []time.Time{c.now()}
+	}
+	a.mu.Unlock()
+	c.add(failureWindow + time.Second)
+	if _, err := a.reserve("9.9.9.9"); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(a.attempts); n != 1 {
+		t.Fatalf("entri kedaluwarsa harus dibuang, sisa %d", n)
+	}
+}
+
+type fakeStepStore struct {
+	mu      sync.Mutex
+	step    int64
+	loadErr error
+	saveErr error
+	saves   int
+}
+
+func (f *fakeStepStore) LastTOTPStep(context.Context) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.step, f.loadErr
+}
+
+func (f *fakeStepStore) SetLastTOTPStep(_ context.Context, s int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.saves++
+	if f.saveErr != nil {
+		return f.saveErr
+	}
+	f.step = s
+	return nil
+}
+
+func TestStepStoreSurvivesRestart(t *testing.T) {
+	st := &fakeStepStore{step: -1}
+	a, c := newTestAuth(t)
+	if a.WithStepStore(st) != a {
+		t.Fatal("WithStepStore harus mengembalikan Auth yang sama")
+	}
+	code := TOTPCode(rfcSecret, c.now())
+	if _, err := a.Login("1.1.1.1", "rahasia", code); err != nil {
+		t.Fatal(err)
+	}
+	if st.step != stepOf(c.now()) || st.saves != 1 {
+		t.Fatalf("langkah harus tersimpan: step=%d saves=%d", st.step, st.saves)
+	}
+	// "restart": Auth baru dengan store yang sama.
+	b := New(a.hash, rfcSecret, c.now).WithStepStore(st)
+	if _, err := b.Login("1.1.1.1", "rahasia", code); err != ErrBadCredentials {
+		t.Fatalf("kode yang baru dipakai harus ditolak setelah restart: %v", err)
+	}
+	c.add(30 * time.Second)
+	if _, err := b.Login("1.1.1.1", "rahasia", TOTPCode(rfcSecret, c.now())); err != nil {
+		t.Fatalf("langkah baru: %v", err)
+	}
+}
+
+func TestStepStoreErrors(t *testing.T) {
+	// galat muat -> -1, kode tetap bisa dipakai
+	a, c := newTestAuth(t)
+	a.WithStepStore(&fakeStepStore{step: 1 << 40, loadErr: errors.New("db mati")})
+	if a.lastStep != -1 {
+		t.Fatalf("galat muat harus jadi -1, dapat %d", a.lastStep)
+	}
+	// galat simpan -> login tetap sukses
+	st := &fakeStepStore{step: -1, saveErr: errors.New("disk penuh")}
+	a2, c2 := newTestAuth(t)
+	a2.WithStepStore(st)
+	if _, err := a2.Login("1.1.1.1", "rahasia", TOTPCode(rfcSecret, c2.now())); err != nil {
+		t.Fatalf("galat simpan tidak boleh menggagalkan login: %v", err)
+	}
+	if st.saves != 1 {
+		t.Fatalf("harus mencoba menyimpan, saves=%d", st.saves)
+	}
+	_ = c
+}
+
+func TestValidHashAndSecret(t *testing.T) {
+	h, _ := HashPassword("x")
+	if !ValidHash(h) {
+		t.Fatal("hash sah ditolak")
+	}
+	for _, bad := range []string{"", "h", "$argon2id$", "$argon2i$v=19$m=65536,t=3,p=2$YWFhYQ$YWFhYQ",
+		"$argon2id$v=18$m=65536,t=3,p=2$YWFhYQ$YWFhYQ", "$argon2id$v=19$m=0,t=3,p=2$YWFhYQ$YWFhYQ",
+		"$argon2id$v=19$m=65536,t=99,p=2$YWFhYQ$YWFhYQ", "$argon2id$v=19$m=65536,t=3,p=2$!!$YWFhYQ",
+		"$argon2id$v=19$m=65536,t=3,p=2$YWFhYQ$"} {
+		if ValidHash(bad) {
+			t.Errorf("hash tak sah diterima: %q", bad)
+		}
+	}
+	if !ValidSecret(rfcSecret) || !ValidSecret("gezd gndv-gy3t") {
+		t.Fatal("secret sah ditolak")
+	}
+	for _, bad := range []string{"", "s", "!!!!", "1890"} {
+		if ValidSecret(bad) {
+			t.Errorf("secret tak sah diterima: %q", bad)
+		}
 	}
 }

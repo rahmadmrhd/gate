@@ -17,42 +17,42 @@ map $http_upgrade $devgate_connection_upgrade {
     ''      close;
 }
 
-# IP klien untuk rate limit login di auth service.
-# Header CF-Connecting-IP HANYA dipercaya bila request datang dari IP Cloudflare
-# (modul realip). Tanpa ini, siapa pun yang menjangkau origin langsung (mis. lewat
-# port forwarding NAT) bisa memalsukan header itu dan menghindari batas percobaan login.
-# Daftar rentang IP Cloudflare: https://www.cloudflare.com/ips/ (periksa dan perbarui berkala).
-set_real_ip_from 173.245.48.0/20;
-set_real_ip_from 103.21.244.0/22;
-set_real_ip_from 103.22.200.0/22;
-set_real_ip_from 103.31.4.0/22;
-set_real_ip_from 141.101.64.0/18;
-set_real_ip_from 108.162.192.0/18;
-set_real_ip_from 190.93.240.0/20;
-set_real_ip_from 188.114.96.0/20;
-set_real_ip_from 197.234.240.0/22;
-set_real_ip_from 198.41.128.0/17;
-set_real_ip_from 162.158.0.0/15;
-set_real_ip_from 104.16.0.0/13;
-set_real_ip_from 104.24.0.0/14;
-set_real_ip_from 172.64.0.0/13;
-set_real_ip_from 131.0.72.0/22;
-set_real_ip_from 2400:cb00::/32;
-set_real_ip_from 2606:4700::/32;
-set_real_ip_from 2803:f800::/32;
-set_real_ip_from 2405:b500::/32;
-set_real_ip_from 2405:8100::/32;
-set_real_ip_from 2a06:98c0::/29;
-set_real_ip_from 2c0f:f248::/32;
-real_ip_header CF-Connecting-IP;
+# Buang cookie akses Gate dari header Cookie sebelum diteruskan ke app dev, supaya
+# kode app dev (atau pihak yang bisa membaca request-nya) tidak pernah melihat
+# kredensial Gate. Subrequest /_auth dan @exchange tetap menerima Cookie asli.
+#
+# PENTING: nama `gate_s` di bawah harus sama dengan `access_cookie` di
+# /etc/devgate/config.json. Bila nilainya diubah, ganti `gate_s` di tiga baris regex ini.
+# Kasus: hanya gate_s -> kosong (header Cookie tidak dikirim); di awal; di tengah atau
+# di akhir. Pemisah `; ` antar cookie lain dipertahankan. Nama mirip (`mygate_s`,
+# `gate_s_x`) tidak ikut terhapus. Batasan: hanya kemunculan pertama yang dibuang
+# (browser tidak pernah mengirim dua `gate_s` untuk host yang sama).
+map $http_cookie $devgate_upstream_cookie {
+    default                                          $http_cookie;
+    "~^gate_s=[^;]*$"                                "";
+    "~^gate_s=[^;]*;\s*(.*)$"                        "$1";
+    "~^(.*?);\s*gate_s=[^;]*((?:;.*)?)$"             "$1$2";
+}
 
 # Redirect HTTP (80) ke HTTPS untuk gate dan host dev.
 # Tetap memakai devgate_no_query supaya request HTTP dengan `?t=` tidak mencatat token di log.
 server {
     listen 80;
     server_name gate.domainmu.com "~^[1-9][0-9]{0,4}-dev\.domainmu\.com$";
+    # IPv6: lihat catatan pada blok 443 di bawah; aktifkan `listen [::]:80;` hanya bila perlu.
+    # listen [::]:80;
 
     access_log /var/log/nginx/devgate-dev.access.log devgate_no_query;
+    # error_log nginx memuat baris `request: "GET /?t=TOKEN"` (query asli) setiap kali
+    # ada galat. Format log tanpa query hanya berlaku untuk access_log, jadi error_log
+    # dibatasi ke level crit: galat level error (mis. upstream mati) tidak tercatat.
+    error_log /var/log/nginx/devgate-dev.error.log crit;
+
+    # Location redirect ini membawa `?t=TOKEN`: jangan boleh disimpan cache, dan jangan
+    # bocor lewat Referer. Cadangan saja: aktifkan juga "Always Use HTTPS" di Cloudflare
+    # supaya link http:// tidak pernah sampai ke origin (lihat docs/INSTALL.md).
+    add_header Cache-Control "no-store" always;
+    add_header Referrer-Policy "no-referrer" always;
 
     return 301 https://$host$request_uri;
 }
@@ -62,7 +62,15 @@ server {
     # Pada nginx < 1.25.1, gabungkan menjadi `listen 443 ssl http2;` dan hapus `http2 on;`.
     listen 443 ssl;
     http2 on;
+    # IPv6 (hanya bila memakai record AAAA DAN host punya IPv6): buka komentar dua baris
+    # `listen [::]` di blok ini dan blok host dev. Tanpa itu, jangan buat record AAAA:
+    # request lewat IPv6 akan jatuh ke vhost default nginx (access log `combined` yang
+    # menulis query `?t=`).
+    # listen [::]:443 ssl;
     server_name gate.domainmu.com;
+
+    # IP klien asli dari Cloudflare, hanya untuk blok ini (salin deploy/cloudflare-realip.conf).
+    include /etc/nginx/snippets/cloudflare-realip.conf;
 
     ssl_certificate     /etc/ssl/cloudflare/domainmu.com.pem;
     ssl_certificate_key /etc/ssl/cloudflare/domainmu.com.key;
@@ -101,13 +109,40 @@ server {
     # Pada nginx < 1.25.1, gabungkan menjadi `listen 443 ssl http2;` dan hapus `http2 on;`.
     listen 443 ssl;
     http2 on;
+    # IPv6: lihat catatan pada blok gate di atas.
+    # listen [::]:443 ssl;
     server_name "~^(?<port>[1-9][0-9]{0,4})-dev\.domainmu\.com$";
+
+    # IP klien asli dari Cloudflare, hanya untuk blok ini (salin deploy/cloudflare-realip.conf).
+    include /etc/nginx/snippets/cloudflare-realip.conf;
 
     ssl_certificate     /etc/ssl/cloudflare/domainmu.com.pem;
     ssl_certificate_key /etc/ssl/cloudflare/domainmu.com.key;
 
     # Wajib pakai log_format tanpa query agar token `?t=` tidak bocor ke log.
     access_log /var/log/nginx/devgate-dev.access.log devgate_no_query;
+    # error_log nginx memuat baris `request: "GET /?t=TOKEN"` (query asli) setiap kali
+    # ada galat; format tanpa query hanya berlaku untuk access_log. Karena itu error_log
+    # blok ini dibatasi ke level crit. Konsekuensinya: galat upstream (mis. app dev mati
+    # atau `connect() failed`) TIDAK tercatat di sini, jadi diagnosis lewat log nginx
+    # berkurang. Untuk debug sementara, turunkan ke `error`, lalu kembalikan ke `crit`
+    # dan hapus lognya (token bisa ikut tercatat di baris `request:`).
+    error_log /var/log/nginx/devgate-dev.error.log crit;
+
+    # Cloudflare bisa menyimpan respons berkas statis (.js, .css, .png, .pdf, dst.) tanpa
+    # Cache-Control, lalu menyajikannya ke siapa pun tanpa menyentuh auth_request. Header
+    # ini melarang cache CDN Cloudflare; Cache-Control app dan cache browser tidak diubah.
+    # Letaknya di level server (bukan location) agar ikut menempel pada respons 401/302
+    # dari @exchange dan galat; `always` memastikan header ikut di respons non-2xx/3xx.
+    # Bila menambah `add_header` di dalam sebuah location, ulangi baris ini di location itu
+    # (add_header dari level atas tidak diwariskan bila location punya add_header sendiri).
+    # Tetap WAJIB pasang Cache Rule Cloudflare "Bypass cache" untuk `*-dev.domainmu.com`
+    # (lihat docs/INSTALL.md).
+    add_header Cloudflare-CDN-Cache-Control "no-store" always;
+
+    # Bawaan nginx menolak body di atas 1 MB dengan 413. Naikkan supaya upload ke app dev
+    # (gambar, berkas impor, dst.) tidak ditolak nginx; sesuaikan bila perlu.
+    client_max_body_size 100m;
 
     # Subrequest internal untuk memeriksa cookie akses di auth service (204 lolos, 401 tolak).
     location = /_auth {
@@ -160,6 +195,14 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Original-URI $request_uri;
         proxy_set_header X-Real-IP $remote_addr;
+
+        # Cookie akses Gate dibuang dari request ke app dev (lihat map di atas). Nama cookie
+        # di map harus sama dengan `access_cookie` di config Gate.
+        proxy_set_header Cookie $devgate_upstream_cookie;
+
+        # Cegah header ganda bila app dev ikut mengirim Cloudflare-CDN-Cache-Control sendiri;
+        # nilai no-store dari add_header level server selalu yang berlaku.
+        proxy_hide_header Cloudflare-CDN-Cache-Control;
 
         # Timeout panjang supaya koneksi WebSocket / HMR yang idle tidak cepat putus.
         proxy_read_timeout 1h;

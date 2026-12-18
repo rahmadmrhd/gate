@@ -54,4 +54,21 @@ Checklist ini untuk memverifikasi Dev Gate secara nyata bersama nginx, Cloudflar
 ## 7. Keamanan log dan siklus hidup service
 
 - [ ] Periksa `/var/log/nginx/devgate-dev.access.log` setelah beberapa kali klik **Buka** dan **Bagikan** -> tidak ada `?t=` atau nilai token yang tercatat di log.
+- [ ] Periksa `/var/log/nginx/devgate-dev.error.log` (level `crit`) dan `/var/log/nginx/error.log` setelah mematikan app dev lalu membuka link bagikan -> tidak ada baris `request: "GET /?t=..."` atau nilai token. (Konsekuensi yang diterima: galat upstream seperti `connect() failed` tidak tercatat di log host dev.)
+- [ ] Buka `http://<port>-dev.domainmu.com/?t=XXXX` (bila "Always Use HTTPS" Cloudflare dimatikan sementara) -> `301` ke `https://` dengan header `Cache-Control: no-store` dan `Referrer-Policy: no-referrer`; log akses tanpa `?t=`.
 - [ ] Jalankan `sudo systemctl restart devgate` saat ada project berjalan dari UI -> semua proses anak ikut berhenti (`KillMode=control-group`), dan sesi login pemilik di browser perlu login ulang.
+
+## 8. Cache Cloudflare dan header respons host dev
+
+- [ ] Cache Rule Cloudflare untuk `*-dev.domainmu.com` -> **Bypass cache** sudah ada dan aktif (Caching -> Cache Rules).
+- [ ] Minta berkas statis dengan cookie sah, mis. `curl -sI -H 'Cookie: gate_s=...' https://<port>-dev.domainmu.com/app.js` dua kali berturut-turut -> `cf-cache-status` bukan `HIT` (biasanya `BYPASS` atau `DYNAMIC`), dan ada tepat satu header `Cloudflare-CDN-Cache-Control: no-store` (juga bila app dev mengirim header itu sendiri).
+- [ ] Setelah langkah di atas, tanpa cookie (`curl -sI https://<port>-dev.domainmu.com/app.js`) -> `401`, bukan `200` dari cache.
+- [ ] Cabut link yang barusan dipakai, lalu `curl -sI https://<port>-dev.domainmu.com/app.js` tanpa cookie -> tetap `401` (tidak ada salinan cache yang tersisa).
+- [ ] Cookie akses tidak bocor ke app dev: jalankan app dev yang mencetak header `Cookie` yang diterimanya (mis. endpoint `/echo-cookie`), buka lewat link bagikan, lalu kirim `Cookie: a=1; gate_s=...; b=2` -> app hanya melihat `a=1; b=2`; cookie bernama mirip (`my_gate_s`, `xgate_s`) tetap diteruskan. (Bila `access_cookie` diubah, nama di `map` nginx harus ikut diubah.)
+- [ ] Upload berkas sekitar 2 MB ke app dev lewat host dev -> tidak dibalas `413` oleh nginx (batas `client_max_body_size` 100m).
+- [ ] IPv6: bila ada record `AAAA`, `curl -6 -sI https://gate.domainmu.com/` dan host dev merespons dari blok Gate (bukan vhost default), dan nginx sudah `listen [::]`. Bila tidak ada IPv6, pastikan tidak ada record `AAAA`.
+- [ ] Firewall VPS: port 80/443 hanya menerima rentang IP Cloudflare; `curl --resolve gate.domainmu.com:443:<IP-VPS> https://gate.domainmu.com/` dari luar rentang itu -> koneksi ditolak atau timeout.
+
+## 9. Batasan yang diketahui (bukan kegagalan uji)
+
+- **WebSocket yang sudah terbuka tidak terputus saat link dicabut atau kedaluwarsa.** Auth hanya dicek saat request upgrade, jadi koneksi yang sudah tersambung (HMR, dll.) tetap hidup sampai ditutup sendiri. Uji untuk memastikan perilakunya: buka halaman dengan HMR lewat link bagikan, cabut link -> koneksi lama masih jalan, tetapi muat ulang halaman atau buka koneksi baru -> `401`. Keputusan perilaku ini menyusul dari pemilik produk.

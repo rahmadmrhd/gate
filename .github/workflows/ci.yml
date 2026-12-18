@@ -63,13 +63,14 @@ jobs:
       - name: go test (shard ${{ matrix.shard.id }})
         run: go test -race -shuffle=on -count=1 ${{ matrix.shard.pkgs }}
 
-  # Satu check tetap untuk branch protection; gagal bila lint atau shard mana pun gagal.
+  # Satu check tetap untuk branch protection; gagal bila plan, lint, atau shard mana pun gagal.
   ok:
     name: CI lulus
     if: always()
-    needs: [lint, test]
+    needs: [plan, lint, test]
     runs-on: ubuntu-latest
     steps:
       - run: |
+          if [ "${{ needs.plan.result }}" != "success" ]; then exit 1; fi
           if [ "${{ needs.lint.result }}" != "success" ]; then exit 1; fi
           case "${{ needs.test.result }}" in success|skipped) ;; *) exit 1 ;; esac

@@ -2,6 +2,7 @@
 # Uji end-to-end alur auth: nginx (tanpa TLS, port tinggi) + gate serve + server dev palsu.
 # Syarat: nginx, python3, curl, dan Go ada. Tidak butuh root; semua di folder temp.
 # Tidak menguji: TLS, Cloudflare, dan websocket.
+# E2E_STRICT=1 mengaktifkan pemeriksaan yang menunggu perbaikan Dispatch (host port tidak sah).
 set -euo pipefail
 export PATH="$HOME/.local/go/bin:$PATH"
 cd "$(dirname "$0")/.."
@@ -14,7 +15,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
-GATE_PORT=18787; NGX_PORT=18080; DEV_PORT=3999; DOM=example.test
+GATE_PORT=18787; NGX_PORT=18080; MAP_PORT=18081; HTTP_PORT=18082; DEV_PORT=3999; DOM=example.test
 PW="pw-uji-123"
 fail() { echo "GAGAL: $*" >&2; exit 1; }
 code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
@@ -34,7 +35,35 @@ EOF
 
 mkdir -p "$T/dev" "$T/projects"
 echo "halo dari app dev" > "$T/dev/index.html"
-(cd "$T/dev" && exec python3 -m http.server "$DEV_PORT" --bind 127.0.0.1 >/dev/null 2>&1) &
+# App dev palsu: melayani berkas statis, /echo-cookie mengembalikan header Cookie yang
+# diterimanya (plus Cloudflare-CDN-Cache-Control milik app), dan POST membaca seluruh body lalu membalas 200 (uji batas ukuran upload).
+cat > "$T/devserver.py" <<'PYEOF'
+import functools, sys
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+root, port = sys.argv[1], int(sys.argv[2])
+class H(SimpleHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _ok(self, body):
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cloudflare-CDN-Cache-Control", "max-age=3600")  # nginx harus menimpanya
+        self.end_headers()
+        self.wfile.write(body)
+    def do_GET(self):
+        if self.path.split("?")[0] == "/echo-cookie":
+            self._ok(self.headers.get("Cookie", "").encode())
+        else:
+            super().do_GET()
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", 0))
+        while n > 0:
+            d = self.rfile.read(min(n, 65536))
+            if not d: break
+            n -= len(d)
+        self._ok(b"ok")
+ThreadingHTTPServer(("127.0.0.1", port), functools.partial(H, directory=root)).serve_forever()
+PYEOF
+python3 "$T/devserver.py" "$T/dev" "$DEV_PORT" >/dev/null 2>&1 &
 PIDS+=($!)
 
 cat > "$T/config.json" <<EOF
@@ -42,19 +71,26 @@ cat > "$T/config.json" <<EOF
  "password_hash":"$HASH","totp_secret":"$SECRET","projects_root":"$T/projects"}
 EOF
 "$T/gate" serve -config "$T/config.json" >"$T/gate.log" 2>&1 &
-PIDS+=($!)
+GATE_PID=$!
+PIDS+=("$GATE_PID")
 
-# Ubah contoh nginx jadi uji lokal: tanpa TLS dan tanpa blok redirect port 80.
-python3 - "$T" "$NGX_PORT" "$DOM" "$GATE_PORT" <<'EOF'
+# Ubah contoh nginx jadi uji lokal: tanpa TLS; blok redirect port 80 pindah ke port tinggi.
+cp deploy/cloudflare-realip.conf "$T/cloudflare-realip.conf"
+python3 - "$T" "$NGX_PORT" "$DOM" "$GATE_PORT" "$MAP_PORT" "$HTTP_PORT" <<'EOF'
 import re, sys
-t, port, dom, gate_port = sys.argv[1:]
+t, port, dom, gate_port, map_port, http_port = sys.argv[1:]
 s = open("deploy/nginx.conf.example").read()
 s = s.replace("domainmu\\.com", dom.replace(".", "\\.")).replace("domainmu.com", dom)
 s = s.replace("127.0.0.1:8787", "127.0.0.1:" + gate_port)
-s = re.sub(r"server \{\s*listen 80;.*?\n\}\n", "", s, count=1, flags=re.S)
+s = s.replace("listen 80;", "listen 127.0.0.1:" + http_port + ";", 1)
 s = re.sub(r"\s*listen 443 ssl;\n\s*http2 on;", f"\n    listen 127.0.0.1:{port};", s)
 s = re.sub(r"\s*ssl_certificate(_key)?\s+[^;]+;", "", s)
 s = re.sub(r"/var/log/nginx/", t + "/", s)
+# Snippet realip diarahkan ke salinan di folder temp (nginx -t ikut memeriksa isinya).
+s = s.replace("/etc/nginx/snippets/cloudflare-realip.conf", t + "/cloudflare-realip.conf")
+# Server khusus uji: memantulkan isi $devgate_upstream_cookie (hasil map di contoh nginx).
+s += ("\nserver {\n  listen 127.0.0.1:" + map_port + ";\n"
+      "  location / { return 200 \"[$devgate_upstream_cookie]\"; }\n}\n")
 open(t + "/sites.conf", "w").write(s)
 open(t + "/nginx.conf", "w").write(
     f"pid {t}/nginx.pid;\nerror_log {t}/error.log;\nevents {{}}\n"
@@ -99,8 +135,76 @@ BODY=$(curl -s -H "Host: $DEVH" -H "Cookie: $ACCESS" "$U/")
 [ -s "$T/devgate-dev.access.log" ] || fail "log akses dev kosong (uji log tidak berarti)"
 if grep -q "$TOKEN" "$T"/*.log; then fail "token bocor ke log"; fi
 
+# --- Pemeriksaan tambahan ---
+
+# (a) Cloudflare-CDN-Cache-Control: no-store ada di respons sukses maupun 401.
+curl -s -D "$T/h200" -o /dev/null -H "Host: $DEVH" -H "Cookie: $ACCESS" "$U/echo-cookie" || true
+curl -s -D "$T/h401" -o /dev/null -H "Host: $DEVH" "$U/" || true
+for f in h200 h401; do
+  tr -d '\r' < "$T/$f" | grep -qi '^cloudflare-cdn-cache-control: no-store$' \
+    || { cat "$T/$f" >&2; fail "Cloudflare-CDN-Cache-Control: no-store tidak ada di respons ($f)"; }
+done
+
+# Header tidak boleh ganda walau app dev mengirim Cloudflare-CDN-Cache-Control sendiri.
+[ "$(tr -d '\r' < "$T/h200" | grep -ci '^cloudflare-cdn-cache-control:')" = 1 ] || fail "Cloudflare-CDN-Cache-Control ganda"
+
+# Blok redirect port 80: 301 membawa Cache-Control/Referrer-Policy, dan query tidak masuk log.
+curl -s -D "$T/hredir" -o /dev/null -H "Host: $DEVH" "http://127.0.0.1:$HTTP_PORT/x?t=TOKENREDIR"
+tr -d '\r' < "$T/hredir" | grep -q '^HTTP/[0-9.]* 301' || fail "redirect port 80 harus 301"
+for h in '^cache-control: no-store$' '^referrer-policy: no-referrer$' '^location: https://'; do
+  tr -d '\r' < "$T/hredir" | grep -qi "$h" || { cat "$T/hredir" >&2; fail "header redirect kurang: $h"; }
+done
+grep -rqF TOKENREDIR "$T"/*.log && fail "token bocor ke log lewat redirect port 80"
+
+# (b) host port tidak sah dijawab 401 (bukan 500).
+# aktif setelah perbaikan Dispatch
+if [ "${E2E_STRICT:-0}" = 1 ]; then
+  C=$(code -H "Host: 99999-dev.$DOM" "$U/"); [ "$C" = 401 ] || fail "host 99999-dev harus 401, dapat $C"
+  # 0-dev tidak cocok regex server_name nginx: jatuh ke blok gate, bukan ke dev (404, tak pernah 200/500).
+  C=$(code -H "Host: 0-dev.$DOM" "$U/"); [ "$C" = 404 ] || fail "host 0-dev harus 404, dapat $C"
+else
+  echo "lewati: host 99999-dev/0-dev -> 401 (set E2E_STRICT=1 setelah perbaikan Dispatch)"
+fi
+
+# (c) cookie akses Gate tidak sampai ke app dev; cookie lain tetap utuh.
+echocookie() { curl -s -H "Host: $DEVH" -H "Cookie: $1" "$U/echo-cookie"; }
+chk() { [ "$2" = "$3" ] || fail "cookie ke app dev ($1): harapan [$3], dapat [$2]"; }
+chk "hanya gate_s" "$(echocookie "$ACCESS")" ""
+chk "gate_s di tengah" "$(echocookie "a=1; $ACCESS; b=2")" "a=1; b=2"
+chk "gate_s di awal" "$(echocookie "$ACCESS; a=1; b=2")" "a=1; b=2"
+chk "gate_s di akhir" "$(echocookie "a=1; b=2; $ACCESS")" "a=1; b=2"
+# Kasus map murni (tanpa auth): tanpa cookie, tanpa gate_s, nama mirip, pemisah tanpa spasi.
+mapcookie() { if [ $# -eq 0 ]; then curl -s "http://127.0.0.1:$MAP_PORT/"; else curl -s -H "Cookie: $1" "http://127.0.0.1:$MAP_PORT/"; fi; }
+chk "map: tanpa Cookie" "$(mapcookie)" "[]"
+chk "map: tanpa gate_s" "$(mapcookie "a=1; b=2")" "[a=1; b=2]"
+chk "map: hanya gate_s" "$(mapcookie "gate_s=X")" "[]"
+chk "map: awal" "$(mapcookie "gate_s=X; a=1; b=2")" "[a=1; b=2]"
+chk "map: tengah" "$(mapcookie "a=1; gate_s=X; b=2")" "[a=1; b=2]"
+chk "map: akhir" "$(mapcookie "a=1; b=2; gate_s=X")" "[a=1; b=2]"
+chk "map: tanpa spasi" "$(mapcookie "a=1;gate_s=X;b=2")" "[a=1;b=2]"
+chk "map: nama mirip" "$(mapcookie "mygate_s=1; gate_s_x=2; a=3")" "[mygate_s=1; gate_s_x=2; a=3]"
+chk "map: nama mirip 2" "$(mapcookie "my_gate_s=1; xgate_s=2; gate_s=X; a=3")" "[my_gate_s=1; xgate_s=2; a=3]"
+chk "map: nama mirip + gate_s awal" "$(mapcookie "gate_s=X; xgate_s=2")" "[xgate_s=2]"
+chk "map: nama mirip + gate_s akhir" "$(mapcookie "my_gate_s=1; gate_s=X")" "[my_gate_s=1]"
+
+# (e) upload 2 MB ke app dev tidak ditolak nginx dengan 413.
+head -c 2097152 /dev/zero > "$T/body.bin"
+C=$(code -X POST -H "Host: $DEVH" -H "Cookie: $ACCESS" -H 'Content-Type: application/octet-stream' \
+  --data-binary "@$T/body.bin" "$U/upload")
+[ "$C" != 413 ] || fail "upload 2 MB ditolak 413"
+[ "$C" = 200 ] || fail "upload 2 MB harus sampai ke app dev (200), dapat $C"
+
 curl -s -o /dev/null -H "Host: $GATEH" -H "Cookie: $OWNER" -H 'Content-Type: application/json' \
   -d '{}' "$U/api/ports/$DEV_PORT/revoke-all"
 [ "$(code -H "Host: $DEVH" -H "Cookie: $ACCESS" "$U/")" = 401 ] || fail "setelah cabut harus 401"
+
+# (d) token tidak tercatat di log mana pun saat gate mati (auth_request gagal -> galat nginx).
+# Dijalankan terakhir karena mematikan gate.
+FAKE="TOKENPALSU$(printf 'z%.0s' $(seq 1 40))"
+kill "$GATE_PID" 2>/dev/null || true
+wait "$GATE_PID" 2>/dev/null || true
+C=$(code -H "Host: $DEVH" "$U/?t=$FAKE")
+[ "$C" != 200 ] || fail "dengan gate mati, request tidak boleh lolos (dapat $C)"
+if grep -rqF "$FAKE" "$T"/*.log; then grep -rlF "$FAKE" "$T"/*.log >&2; fail "token palsu bocor ke log saat gate mati"; fi
 
 echo "OK: alur nginx + gate lolos"

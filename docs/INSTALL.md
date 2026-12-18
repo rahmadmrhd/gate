@@ -19,7 +19,7 @@ Auth service `gate` hanya listen di `127.0.0.1:8787` (tidak pernah langsung terb
 
 1. Buka dashboard Cloudflare -> pilih domain `domainmu.com` -> **DNS** -> **Records**.
 2. Tambahkan record wildcard satu tingkat:
-   - **Type:** `A` (atau `AAAA` untuk IPv6)
+   - **Type:** `A` (jangan buat `AAAA` kecuali server punya IPv6 dan nginx sudah `listen [::]`; lihat langkah 6)
    - **Name:** `*` (hasilnya `*.domainmu.com`)
    - **IPv4 address:** IP publik VPS
    - **Proxy status:** **Proxied** (awan oranye)
@@ -46,10 +46,28 @@ sudo chmod 600 /etc/ssl/cloudflare/domainmu.com.key
 ```
 
 4. Di dashboard Cloudflare -> **SSL/TLS** -> **Overview**, pilih mode enkripsi **Full (strict)**.
+5. Di **SSL/TLS** -> **Edge Certificates**, aktifkan **Always Use HTTPS**. Link `http://...?t=TOKEN` lalu dialihkan di edge Cloudflare dan tidak pernah sampai ke origin. Blok port 80 di nginx tetap ada sebagai cadangan: redirect 301-nya membawa `Cache-Control: no-store` dan `Referrer-Policy: no-referrer`, dan access log-nya tanpa query.
 
 ---
 
-## 3. Build dan pasang binary `gate`
+## 3. Cache Rule Cloudflare untuk host dev (WAJIB)
+
+Cloudflare menyimpan berkas statis (`.js`, `.css`, `.png`, `.pdf`, dst.) berdasarkan ekstensi, bahkan bila app tidak mengirim `Cache-Control`. Respons `200` yang sudah tersimpan disajikan **dari edge Cloudflare tanpa menyentuh nginx**, jadi `auth_request` tidak dijalankan: orang tanpa cookie, atau dengan link yang sudah dicabut atau kedaluwarsa, tetap bisa mengunduh berkas itu. Pencabutan akses tidak berarti bila respons masih ada di cache.
+
+Pertahanan berlapis dua (keduanya wajib):
+
+1. **Cache Rule** (langkah ini): **Caching** -> **Cache Rules** -> **Create rule**.
+   - Nama: `devgate bypass cache`
+   - Kondisi: **Hostname** *wildcard* `*-dev.domainmu.com` (atau ekspresi `http.host wildcard "*-dev.domainmu.com"`).
+   - Aksi: **Bypass cache**.
+   - Simpan dan deploy. Pastikan tidak ada Page Rule atau Cache Rule lain yang lebih tinggi prioritasnya dan menyuruh cache host ini.
+2. **Header dari nginx**: contoh konfigurasi sudah memasang `Cloudflare-CDN-Cache-Control: no-store` pada setiap respons host dev (cache browser dan `Cache-Control` app tidak diubah). Ini cadangan bila rule di langkah 1 salah atau terhapus.
+
+Cara memeriksa: lihat `docs/e2e-checklist.md`, bagian cache Cloudflare (header `cf-cache-status` tidak boleh `HIT`).
+
+---
+
+## 4. Build dan pasang binary `gate`
 
 Dari direktori repo ini:
 
@@ -60,7 +78,7 @@ sudo install -m 0755 gate /usr/local/bin/gate
 
 ---
 
-## 4. Buat password hash, TOTP, dan file konfigurasi
+## 5. Buat password hash, TOTP, dan file konfigurasi
 
 Buat direktori konfigurasi dan salin contoh konfigurasi:
 
@@ -100,15 +118,19 @@ Perintah ini mencetak dua baris:
 
 ---
 
-## 5. Pasang konfigurasi nginx
+## 6. Pasang konfigurasi nginx
 
 Salin contoh konfigurasi dan sesuaikan domain serta path sertifikat:
 
 ```bash
+sudo mkdir -p /etc/nginx/snippets
+sudo cp deploy/cloudflare-realip.conf /etc/nginx/snippets/cloudflare-realip.conf
 sudo cp deploy/nginx.conf.example /etc/nginx/sites-available/devgate
 sudo nano /etc/nginx/sites-available/devgate
 sudo ln -s /etc/nginx/sites-available/devgate /etc/nginx/sites-enabled/devgate
 ```
+
+`cloudflare-realip.conf` berisi rentang IP Cloudflare (`set_real_ip_from`) dan `real_ip_header CF-Connecting-IP`. Snippet ini di-`include` hanya di blok server Gate dan blok host dev (bukan level `http`), supaya vhost lain di server yang sama tidak ikut berubah. Periksa daftar rentangnya berkala di https://www.cloudflare.com/ips/.
 
 Uji sintaks sebelum memuat ulang nginx:
 
@@ -119,9 +141,36 @@ sudo systemctl reload nginx
 
 Pastikan `nginx -t` bersih tanpa error. Log akses untuk host dev ditulis ke `/var/log/nginx/devgate-dev.access.log` memakai format tanpa query (`devgate_no_query`), sehingga token `?t=` tidak tercatat.
 
+Hal lain yang diatur contoh konfigurasi (baca komentar di dalamnya):
+
+- **error_log host dev dibatasi level `crit`** (`/var/log/nginx/devgate-dev.error.log`). Format tanpa query hanya berlaku untuk access log; error log nginx menulis `request: "GET /?t=TOKEN"` setiap ada galat (mis. app dev mati). Konsekuensinya, galat upstream (`connect() failed`, dst.) tidak tercatat di sana, jadi diagnosis lewat log nginx berkurang; lihat status project dari UI Gate. Untuk debug sementara turunkan ke `error`, lalu kembalikan dan hapus lognya.
+- **Cookie akses Gate dibuang dari request ke app dev** lewat `map $http_cookie $devgate_upstream_cookie` + `proxy_set_header Cookie $devgate_upstream_cookie;`. Nama cookie bawaan `gate_s`. Bila `access_cookie` di `/etc/devgate/config.json` diubah, **ganti `gate_s` pada tiga baris regex di `map`** dengan nama yang sama; bila tidak, cookie akses bocor ke app dev. Subrequest `/_auth` dan penukaran token tetap menerima cookie asli.
+- **`client_max_body_size 100m`** di host dev, supaya upload ke app dev tidak dibalas `413` oleh batas bawaan nginx (1 MB). Ubah sesuai kebutuhan.
+- **Header `Cloudflare-CDN-Cache-Control: no-store`** pada host dev (lihat langkah 3).
+
+### IPv6
+
+Contoh konfigurasi hanya listen di IPv4. Bila memakai record `AAAA` dan server punya IPv6, buka komentar baris `listen [::]:80;` dan `listen [::]:443 ssl;` di setiap blok. **Tanpa itu, jangan buat record `AAAA`**: request lewat IPv6 akan jatuh ke vhost default nginx, yang biasanya memakai access log `combined` dan menulis query `?t=` ke log.
+
+Pastikan vhost default nginx (mis. `/etc/nginx/sites-enabled/default`) **tidak menerima host Gate** dan tidak mencatat URL lengkap. Contoh vhost penangkap semua yang aman (tolak handshake TLS dan koneksi tanpa nama dikenal; nginx 1.19.4+):
+
+```nginx
+server {
+    listen 80 default_server;
+    listen 443 ssl default_server;
+    ssl_reject_handshake on;
+    access_log off;
+    return 444;
+}
+```
+
+### Firewall: hanya IP Cloudflare
+
+`real_ip_header CF-Connecting-IP` hanya dipercaya untuk request dari rentang Cloudflare, tetapi tetap batasi port 80/443 di firewall (security group VPS atau `ufw`/`nftables`) **hanya untuk rentang IP Cloudflare** (daftar sama dengan `cloudflare-realip.conf`). Dengan begitu origin tidak bisa dijangkau langsung, sehingga Cloudflare (WAF, Cache Rule, rate limit) tidak bisa dilewati dan IP klien tidak bisa dipalsukan. Port SSH tetap dibatasi sendiri sesuai kebutuhan.
+
 ---
 
-## 6. Aktifkan service systemd
+## 7. Aktifkan service systemd
 
 Salin file unit dan sesuaikan `User`/`Group` (ganti `dev` bila username berbeda) serta `PATH` jika Node/nvm/fnm/Go/Cargo/PHP berada di direktori home:
 
@@ -143,7 +192,7 @@ Buka `https://gate.domainmu.com` di browser, lalu login memakai password dan kod
 
 ---
 
-## 7. Aturan bind server dev (WAJIB `127.0.0.1`)
+## 8. Aturan bind server dev (WAJIB `127.0.0.1`)
 
 Dev Gate **hanya** menampilkan dan mem-proxy server yang listen di `127.0.0.1`:
 
@@ -153,7 +202,7 @@ Dev Gate **hanya** menampilkan dan mem-proxy server yang listen di `127.0.0.1`:
 
 ---
 
-## 8. Catatan per framework
+## 9. Catatan per framework
 
 Karena nginx meneruskan header `Host` asli (`PORT-dev.domainmu.com`), beberapa framework yang memeriksa `Host` atau URL proxy perlu penyesuaian kecil.
 
@@ -192,9 +241,11 @@ export default defineConfig({
 
 ---
 
-## 9. Peringatan keamanan
+## 10. Peringatan keamanan
 
 - **Sesi pemilik sangat berkuasa:** sesi login di `gate.domainmu.com` bisa menjalankan dan menghentikan server project di VPS (meski menambah/mengubah/menghapus custom command tetap meminta password ulang). Gunakan password kuat, jaga aplikasi TOTP, dan logout bila memakai perangkat bersama.
 - **Link bagikan memberi akses penuh ke app dev:** penerima link bisa mengakses seluruh aplikasi dev tersebut, termasuk panel admin, debug toolbar, atau halaman tanpa autentikasi di mode development. **Jangan bagikan link ke orang yang tidak dipercaya**, dan segera klik **Cabut** bila link sudah tidak diperlukan.
 - **Lindungi `/etc/devgate/config.json`:** file ini berisi `password_hash` dan `totp_secret`; pastikan izinnya `600` dan jangan pernah dimasukkan ke git atau log.
-- **IP klien (`CF-Connecting-IP`):** contoh nginx memakai modul `realip` (`set_real_ip_from` rentang Cloudflare + `real_ip_header CF-Connecting-IP`), sehingga header itu hanya dipercaya bila request benar-benar datang dari Cloudflare. Klien yang menjangkau VPS langsung tidak bisa memalsukan IP untuk menghindari batas percobaan login. Perbarui daftar rentang dari https://www.cloudflare.com/ips/ secara berkala. Tetap disarankan membatasi port 80/443 hanya untuk IP Cloudflare lewat firewall.
+- **IP klien (`CF-Connecting-IP`):** contoh nginx memakai modul `realip` lewat snippet `cloudflare-realip.conf` (`set_real_ip_from` rentang Cloudflare + `real_ip_header CF-Connecting-IP`) di blok server Gate dan host dev, sehingga header itu hanya dipercaya bila request benar-benar datang dari Cloudflare. Klien yang menjangkau VPS langsung tidak bisa memalsukan IP untuk menghindari batas percobaan login. Perbarui daftar rentang dari https://www.cloudflare.com/ips/ secara berkala dan batasi firewall hanya untuk IP Cloudflare (lihat langkah 6).
+- **Cache Cloudflare:** Cache Rule **Bypass cache** untuk `*-dev.domainmu.com` wajib (langkah 3). Tanpa itu, berkas statis yang tersimpan di edge bisa diunduh tanpa melewati auth, termasuk setelah link dicabut.
+- **Batasan yang diketahui: WebSocket yang sudah terbuka tidak ikut terputus.** Auth hanya diperiksa saat request upgrade. Koneksi WebSocket (HMR dll.) yang sudah tersambung tetap hidup walau link dicabut atau kedaluwarsa setelahnya, sampai koneksi itu tutup sendiri (batas `proxy_read_timeout 1h` bila idle). Cabut akses lalu restart project bila koneksi yang sedang terbuka harus ikut putus. Keputusan perilaku ini menyusul dari pemilik produk.

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"devgate/internal/discover"
+	"devgate/internal/store"
 )
 
 const (
@@ -40,7 +41,7 @@ func (f *fakePorts) SetPort(_ context.Context, p string, port int) error {
 	defer f.mu.Unlock()
 	for other, v := range f.m {
 		if other != p && v == port {
-			return fmt.Errorf("port %d dipakai %s", port, other)
+			return fmt.Errorf("port %d dipakai %s: %w", port, other, store.ErrPortTaken)
 		}
 	}
 	f.m[p] = port
@@ -118,7 +119,7 @@ func ctx() context.Context { return context.Background() }
 func TestStartRunsInProjectDirWithEnv(t *testing.T) {
 	r, _, fp := newTest(t, 4)
 	dir := t.TempDir()
-	if err := r.Start(ctx(), "p", dir, nil, `echo "$PWD $PORT $HOST"; sleep 30`); err != nil {
+	if err := r.Start(ctx(), "p", dir, nil, `echo "$PWD $PORT $HOST"; sleep 30`, ""); err != nil {
 		t.Fatal(err)
 	}
 	real, _ := filepath.EvalSymlinks(dir)
@@ -134,7 +135,7 @@ func TestStartRunsInProjectDirWithEnv(t *testing.T) {
 
 func TestStartArgvRunsWithoutShell(t *testing.T) {
 	r, _, _ := newTest(t, 4)
-	if err := r.Start(ctx(), "p", t.TempDir(), []string{"echo", "a;b $HOME"}, ""); err != nil {
+	if err := r.Start(ctx(), "p", t.TempDir(), []string{"echo", "a;b $HOME"}, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "log argv", func() bool { return len(r.Log("p")) > 0 })
@@ -145,7 +146,7 @@ func TestStartArgvRunsWithoutShell(t *testing.T) {
 
 func TestStopKillsWholeProcessGroup(t *testing.T) {
 	r, _, _ := newTest(t, 4)
-	if err := r.Start(ctx(), "p", t.TempDir(), nil, `sleep 300 & echo child=$!; wait`); err != nil {
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, `sleep 300 & echo child=$!; wait`, ""); err != nil {
 		t.Fatal(err)
 	}
 	var child int
@@ -174,7 +175,7 @@ func TestStopEscalatesToKill(t *testing.T) {
 	r, _, _ := newTest(t, 4)
 	r.stopGrace = 300 * time.Millisecond
 	// Mengabaikan SIGTERM (dan anaknya mewarisi): hanya SIGKILL yang bisa mematikan.
-	if err := r.Start(ctx(), "p", t.TempDir(), nil, `trap '' TERM; echo ready; while :; do sleep 1; done`); err != nil {
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, `trap '' TERM; echo ready; while :; do sleep 1; done`, ""); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "ready", func() bool { return len(r.Log("p")) > 0 })
@@ -194,11 +195,11 @@ func TestStopEscalatesToKill(t *testing.T) {
 func TestStartRejectsWhenMaxReached(t *testing.T) {
 	r, _, _ := newTest(t, 2)
 	for _, n := range []string{"a", "b"} {
-		if err := r.Start(ctx(), n, t.TempDir(), nil, "sleep 30"); err != nil {
+		if err := r.Start(ctx(), n, t.TempDir(), nil, "sleep 30", ""); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := r.Start(ctx(), "c", t.TempDir(), nil, "sleep 30"); !errors.Is(err, ErrMaxReached) {
+	if err := r.Start(ctx(), "c", t.TempDir(), nil, "sleep 30", ""); !errors.Is(err, ErrMaxReached) {
 		t.Fatalf("want ErrMaxReached, got %v", err)
 	}
 	if st := r.Status(ctx(), "c"); st.State != StateStopped {
@@ -207,17 +208,17 @@ func TestStartRejectsWhenMaxReached(t *testing.T) {
 	if err := r.Stop(ctx(), "a"); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Start(ctx(), "c", t.TempDir(), nil, "sleep 30"); err != nil {
+	if err := r.Start(ctx(), "c", t.TempDir(), nil, "sleep 30", ""); err != nil {
 		t.Fatalf("slot kosong harus bisa dipakai: %v", err)
 	}
 }
 
 func TestStartTwiceRejected(t *testing.T) {
 	r, _, _ := newTest(t, 4)
-	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30"); err != nil {
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30", ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30"); !errors.Is(err, ErrAlreadyRunning) {
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30", ""); !errors.Is(err, ErrAlreadyRunning) {
 		t.Fatalf("want ErrAlreadyRunning, got %v", err)
 	}
 }
@@ -226,7 +227,7 @@ func TestStatusBlockedWhenListenerOn0000(t *testing.T) {
 	for _, addr := range []string{"0.0.0.0", "::1", "*"} {
 		t.Run(addr, func(t *testing.T) {
 			r, fs, _ := newTest(t, 4)
-			if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30"); err != nil {
+			if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30", ""); err != nil {
 				t.Fatal(err)
 			}
 			pid := r.Status(ctx(), "p").PID
@@ -241,7 +242,7 @@ func TestStatusBlockedWhenListenerOn0000(t *testing.T) {
 
 func TestStatusRunningWhenLoopbackListenerInGroup(t *testing.T) {
 	r, fs, _ := newTest(t, 4)
-	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30"); err != nil {
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30", ""); err != nil {
 		t.Fatal(err)
 	}
 	st := r.Status(ctx(), "p")
@@ -249,13 +250,13 @@ func TestStatusRunningWhenLoopbackListenerInGroup(t *testing.T) {
 		t.Fatalf("awal harus starting, %s", st.State)
 	}
 	// Listener milik proses lain (di luar grup) tidak dihitung.
-	fs.set(discover.Listener{Port: 6000, Addr: "127.0.0.1", PID: os.Getpid()})
+	fs.set(discover.Listener{Port: tMin + 50, Addr: "127.0.0.1", PID: os.Getpid()})
 	if st := r.Status(ctx(), "p"); st.State != StateStarting {
 		t.Fatalf("listener di luar grup harus diabaikan, %+v", st)
 	}
-	fs.set(discover.Listener{Port: 6001, Addr: "127.0.0.1", PID: st.PID})
+	fs.set(discover.Listener{Port: tMin + 51, Addr: "127.0.0.1", PID: st.PID})
 	st = r.Status(ctx(), "p")
-	if st.State != StateRunning || st.Port != 6001 {
+	if st.State != StateRunning || st.Port != tMin+51 {
 		t.Fatalf("got %+v", st)
 	}
 }
@@ -263,7 +264,7 @@ func TestStatusRunningWhenLoopbackListenerInGroup(t *testing.T) {
 func TestLogKeepsLast1000Lines(t *testing.T) {
 	r, _, _ := newTest(t, 4)
 	script := `i=1; while [ $i -le 1500 ]; do echo line$i; i=$((i+1)); done`
-	if err := r.Start(ctx(), "p", t.TempDir(), nil, script); err != nil {
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, script, ""); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "selesai", func() bool { return r.Status(ctx(), "p").State == StateExited })
@@ -275,7 +276,7 @@ func TestLogKeepsLast1000Lines(t *testing.T) {
 
 func TestExitedStatusKeepsError(t *testing.T) {
 	r, _, _ := newTest(t, 4)
-	if err := r.Start(ctx(), "p", t.TempDir(), nil, "echo boom; exit 3"); err != nil {
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, "echo boom; exit 3", ""); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "exited", func() bool { return r.Status(ctx(), "p").State == StateExited })
@@ -287,7 +288,7 @@ func TestExitedStatusKeepsError(t *testing.T) {
 		t.Fatalf("log=%v", lg)
 	}
 	// Setelah selesai, project boleh dijalankan lagi.
-	if err := r.Start(ctx(), "p", t.TempDir(), nil, "exit 0"); err != nil {
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, "exit 0", ""); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "exited 2", func() bool { return r.Status(ctx(), "p").State == StateExited })
@@ -299,7 +300,7 @@ func TestExitedStatusKeepsError(t *testing.T) {
 func TestPortStickyAcrossRestart(t *testing.T) {
 	r, _, fp := newTest(t, 4)
 	script := `echo port=$PORT; sleep 30`
-	if err := r.Start(ctx(), "p", t.TempDir(), nil, script); err != nil {
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, script, ""); err != nil {
 		t.Fatal(err)
 	}
 	first := fp.get("p")
@@ -307,13 +308,13 @@ func TestPortStickyAcrossRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Project lain mengambil port berikutnya, bukan port milik p.
-	if err := r.Start(ctx(), "other", t.TempDir(), nil, script); err != nil {
+	if err := r.Start(ctx(), "other", t.TempDir(), nil, script, ""); err != nil {
 		t.Fatal(err)
 	}
 	if fp.get("other") == first {
 		t.Fatal("port tetap p direbut project lain")
 	}
-	if err := r.Start(ctx(), "p", t.TempDir(), nil, script); err != nil {
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, script, ""); err != nil {
 		t.Fatal(err)
 	}
 	if fp.get("p") != first {
@@ -329,7 +330,7 @@ func TestStartFailsWhenStickyPortTaken(t *testing.T) {
 	r, fs, fp := newTest(t, 4)
 	fp.m["p"] = 43010
 	fs.set(discover.Listener{Port: 43010, Addr: "127.0.0.1", PID: 1})
-	err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30")
+	err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30", "")
 	if !errors.Is(err, ErrPortInUse) {
 		t.Fatalf("want ErrPortInUse, got %v", err)
 	}
@@ -348,13 +349,13 @@ func TestPortAssignmentSkipsTakenAndBlocked(t *testing.T) {
 	fp.m["other"] = tMin                                               // dipegang project lain
 	fs.set(discover.Listener{Port: tMin + 1, Addr: "0.0.0.0", PID: 1}) // sedang listen
 	// tMin+2 bebas, tMin+3 diblokir.
-	if err := r.Start(ctx(), "a", t.TempDir(), nil, "sleep 30"); err != nil {
+	if err := r.Start(ctx(), "a", t.TempDir(), nil, "sleep 30", ""); err != nil {
 		t.Fatal(err)
 	}
 	if fp.get("a") != tMin+2 {
 		t.Fatalf("a dapat %d", fp.get("a"))
 	}
-	if err := r.Start(ctx(), "b", t.TempDir(), nil, "sleep 30"); err != nil {
+	if err := r.Start(ctx(), "b", t.TempDir(), nil, "sleep 30", ""); err != nil {
 		t.Fatal(err)
 	}
 	if fp.get("b") != tMin+4 {
@@ -365,13 +366,13 @@ func TestPortAssignmentSkipsTakenAndBlocked(t *testing.T) {
 func TestRestartKeepsPort(t *testing.T) {
 	r, _, fp := newTest(t, 4)
 	script := `echo port=$PORT; sleep 30`
-	if err := r.Start(ctx(), "p", t.TempDir(), nil, script); err != nil {
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, script, ""); err != nil {
 		t.Fatal(err)
 	}
 	pid1 := r.Status(ctx(), "p").PID
 	port := fp.get("p")
 	waitFor(t, "baris pertama", func() bool { return len(r.Log("p")) == 1 })
-	if err := r.Restart(ctx(), "p", t.TempDir(), nil, script); err != nil {
+	if err := r.Restart(ctx(), "p", t.TempDir(), nil, script, ""); err != nil {
 		t.Fatal(err)
 	}
 	st := r.Status(ctx(), "p")
@@ -393,7 +394,7 @@ func TestSubscribeGetsHistoryThenLive(t *testing.T) {
 	r, _, _ := newTest(t, 4)
 	dir := t.TempDir()
 	script := `echo one; echo two; while [ ! -f go ]; do sleep 0.05; done; echo three; sleep 30`
-	if err := r.Start(ctx(), "p", dir, nil, script); err != nil {
+	if err := r.Start(ctx(), "p", dir, nil, script, ""); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "dua baris", func() bool { return len(r.Log("p")) == 2 })
@@ -466,7 +467,7 @@ func TestStartingNoteAfter120s(t *testing.T) {
 	r, fs, _ := newTest(t, 4)
 	clock := time.Unix(1_700_000_000, 0)
 	r.now = func() time.Time { return clock }
-	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30"); err != nil {
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30", ""); err != nil {
 		t.Fatal(err)
 	}
 	clock = clock.Add(119 * time.Second)
@@ -482,7 +483,7 @@ func TestStartingNoteAfter120s(t *testing.T) {
 		t.Fatal("proses tidak boleh dibunuh")
 	}
 	// Begitu listen, catatan hilang.
-	fs.set(discover.Listener{Port: 6100, Addr: "127.0.0.1", PID: st.PID})
+	fs.set(discover.Listener{Port: tMin + 52, Addr: "127.0.0.1", PID: st.PID})
 	if st := r.Status(ctx(), "p"); st.State != StateRunning || st.Note != "" {
 		t.Fatalf("got %+v", st)
 	}
@@ -492,7 +493,7 @@ func TestStopAllStopsEverything(t *testing.T) {
 	r, _, _ := newTest(t, 4)
 	var pids []int
 	for _, n := range []string{"a", "b", "c"} {
-		if err := r.Start(ctx(), n, t.TempDir(), nil, "sleep 300"); err != nil {
+		if err := r.Start(ctx(), n, t.TempDir(), nil, "sleep 300", ""); err != nil {
 			t.Fatal(err)
 		}
 		pids = append(pids, r.Status(ctx(), n).PID)
@@ -507,14 +508,14 @@ func TestStopAllStopsEverything(t *testing.T) {
 
 func TestStartRejectsEmptyCommand(t *testing.T) {
 	r, _, _ := newTest(t, 4)
-	if err := r.Start(ctx(), "p", t.TempDir(), nil, ""); err == nil {
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, "", ""); err == nil {
 		t.Fatal("perintah kosong harus ditolak")
 	}
 }
 
 func TestStartMissingBinaryFails(t *testing.T) {
 	r, _, _ := newTest(t, 4)
-	if err := r.Start(ctx(), "p", t.TempDir(), []string{"/tidak/ada/bin"}, ""); err == nil {
+	if err := r.Start(ctx(), "p", t.TempDir(), []string{"/tidak/ada/bin"}, "", ""); err == nil {
 		t.Fatal("harus gagal")
 	}
 	if st := r.Status(ctx(), "p"); st.State != StateStopped {

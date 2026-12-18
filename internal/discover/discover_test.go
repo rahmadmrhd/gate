@@ -1,9 +1,14 @@
 package discover
 
 import (
+	"context"
+	"errors"
 	"os"
 	"reflect"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func fixture(t *testing.T) []Listener {
@@ -75,5 +80,107 @@ func TestDisplayName(t *testing.T) {
 		if got := DisplayName(in); got != want {
 			t.Errorf("DisplayName(%q) = %q, mau %q", in, got, want)
 		}
+	}
+}
+
+// waitersOf membaca jumlah pemanggil yang sudah ikut pemindaian yang sedang berjalan.
+func waitersOf() int {
+	flightMu.Lock()
+	defer flightMu.Unlock()
+	if current == nil {
+		return 0
+	}
+	return current.waiters
+}
+
+func TestScanCoalescesConcurrentCalls(t *testing.T) {
+	var calls atomic.Int32
+	release := make(chan struct{})
+	old := scanOnce
+	scanOnce = func(context.Context) ([]Listener, error) {
+		calls.Add(1)
+		<-release
+		return []Listener{{Port: 3000, Addr: "127.0.0.1"}}, nil
+	}
+	defer func() { scanOnce = old }()
+
+	const n = 20
+	var wg sync.WaitGroup
+	results := make([][]Listener, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ls, err := Scan(context.Background())
+			if err != nil {
+				t.Error(err)
+			}
+			results[i] = ls
+		}(i)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for waitersOf() < n {
+		if time.Now().After(deadline) {
+			t.Fatalf("hanya %d pemanggil yang ikut", waitersOf())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	wg.Wait()
+	if c := calls.Load(); c != 1 {
+		t.Fatalf("ss dijalankan %d kali, mau 1", c)
+	}
+	for i, r := range results {
+		if len(r) != 1 || r[0].Port != 3000 {
+			t.Fatalf("hasil %d: %+v", i, r)
+		}
+	}
+	// Tanpa cache: panggilan berikutnya memindai lagi.
+	scanOnce = func(context.Context) ([]Listener, error) {
+		calls.Add(1)
+		return nil, nil
+	}
+	if _, err := Scan(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if c := calls.Load(); c != 2 {
+		t.Fatalf("panggilan baru harus memindai segar, calls=%d", c)
+	}
+}
+
+func TestScanSharesError(t *testing.T) {
+	old := scanOnce
+	boom := errors.New("boom")
+	scanOnce = func(context.Context) ([]Listener, error) { return nil, boom }
+	defer func() { scanOnce = old }()
+	if _, err := Scan(context.Background()); !errors.Is(err, boom) {
+		t.Fatalf("err=%v", err)
+	}
+}
+
+func TestScanCallerCancelDoesNotAffectOthers(t *testing.T) {
+	release := make(chan struct{})
+	old := scanOnce
+	scanOnce = func(context.Context) ([]Listener, error) {
+		<-release
+		return []Listener{{Port: 1}}, nil
+	}
+	defer func() { scanOnce = old }()
+
+	cctx, cancel := context.WithCancel(context.Background())
+	canceled := make(chan error, 1)
+	go func() { _, err := Scan(cctx); canceled <- err }()
+	other := make(chan error, 1)
+	go func() { _, err := Scan(context.Background()); other <- err }()
+	for waitersOf() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	if err := <-canceled; !errors.Is(err, context.Canceled) {
+		t.Fatalf("pemanggil batal harus context.Canceled, dapat %v", err)
+	}
+	close(release)
+	if err := <-other; err != nil {
+		t.Fatalf("pemanggil lain harus tetap sukses: %v", err)
 	}
 }

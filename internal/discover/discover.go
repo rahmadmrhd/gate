@@ -10,6 +10,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 )
 
 // Listener satu soket listen. Project = cwd penuh proses, kosong bila tak terbaca.
@@ -56,8 +58,11 @@ func ParseSS(out string) []Listener {
 	return ls
 }
 
-// Scan menjalankan `ss -ltnpH` lalu mengisi Project dari /proc/<pid>/cwd.
-func Scan(ctx context.Context) ([]Listener, error) {
+// scanTimeout batas waktu satu pemindaian bersama (tidak bergantung pada konteks pemanggil mana pun).
+const scanTimeout = 10 * time.Second
+
+// scanOnce menjalankan `ss -ltnpH` lalu mengisi Project dari /proc/<pid>/cwd. Diganti di tes.
+var scanOnce = func(ctx context.Context) ([]Listener, error) {
 	out, err := exec.CommandContext(ctx, "ss", "-ltnpH").Output()
 	if err != nil {
 		return nil, fmt.Errorf("ss: %w", err)
@@ -70,6 +75,53 @@ func Scan(ctx context.Context) ([]Listener, error) {
 		}
 	}
 	return ls, nil
+}
+
+// flight satu pemindaian yang sedang berjalan; semua pemanggil yang datang selama itu ikut menunggunya.
+type flight struct {
+	done    chan struct{}
+	ls      []Listener
+	err     error
+	waiters int // jumlah pemanggil yang ikut (dibaca tes)
+}
+
+var (
+	flightMu sync.Mutex
+	current  *flight
+)
+
+// Scan memindai listener. Panggilan bersamaan berbagi satu proses `ss` yang sedang berjalan
+// (coalescing); tidak ada cache, jadi panggilan setelah pemindaian selesai memindai lagi dari awal.
+func Scan(ctx context.Context) ([]Listener, error) {
+	flightMu.Lock()
+	f := current
+	if f == nil {
+		f = &flight{done: make(chan struct{})}
+		current = f
+		go func() {
+			// Konteks sendiri: batalnya satu pemanggil tidak boleh menggagalkan pemanggil lain.
+			sctx, cancel := context.WithTimeout(context.Background(), scanTimeout)
+			defer cancel()
+			ls, err := scanOnce(sctx)
+			flightMu.Lock()
+			f.ls, f.err = ls, err
+			current = nil
+			flightMu.Unlock()
+			close(f.done)
+		}()
+	}
+	f.waiters++
+	flightMu.Unlock()
+
+	select {
+	case <-f.done:
+		if f.err != nil {
+			return nil, f.err
+		}
+		return append([]Listener(nil), f.ls...), nil // salinan: pemanggil bebas mengubah
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // Eligible: hanya yang bind 127.0.0.1 dan port-nya diizinkan; satu entri per port.

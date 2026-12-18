@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -232,5 +233,130 @@ func TestOpenFileAndMemoryReopen(t *testing.T) {
 	got, _ := s2.ListActiveShare(ctx, t0)
 	if len(got) != 1 {
 		t.Fatalf("data hilang setelah buka ulang: %+v", got)
+	}
+}
+
+func TestSetPortTakenReturnsErrPortTaken(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	if err := s.SetPort(ctx, "a", 3100); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetPort(ctx, "b", 3100); !errors.Is(err, ErrPortTaken) {
+		t.Fatalf("want ErrPortTaken, got %v", err)
+	}
+	// Galat lain (di sini: konteks batal) dikembalikan apa adanya, bukan ErrPortTaken.
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := s.SetPort(cctx, "b", 3101); err == nil || errors.Is(err, ErrPortTaken) {
+		t.Fatalf("galat lain harus apa adanya, got %v", err)
+	}
+}
+
+func TestPurgeExpired(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	now := t0.Add(72 * time.Hour)
+	mk := func(exp time.Time, hash string) int64 {
+		l := mkLink(3000, "share", time.Hour)
+		l.ExpiresAt = exp
+		id, err := s.InsertLink(ctx, l, hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	live := mk(now.Add(time.Hour), "live")
+	expiredRecent := mk(now.Add(-time.Hour), "recent") // kedaluwarsa < 1 hari: link tetap, sesi hilang
+	expiredOld := mk(now.Add(-48*time.Hour), "old")    // kedaluwarsa > 1 hari: link ikut hilang
+	revoked := mk(now.Add(time.Hour), "revoked")
+	if err := s.Revoke(ctx, revoked, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		link int64
+		h    string
+		exp  time.Time
+	}{
+		{live, "s-live", now.Add(time.Hour)},
+		{live, "s-live-expired", now.Add(-time.Minute)},
+		{expiredRecent, "s-recent", now.Add(time.Hour)},
+		{expiredOld, "s-old", now.Add(time.Hour)},
+		{revoked, "s-revoked", now.Add(time.Hour)},
+	} {
+		if err := s.InsertSession(ctx, c.link, c.h, c.exp); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := s.PurgeExpired(ctx, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 4 sesi (live-expired, recent, old, revoked) + 1 link (old).
+	if n != 5 {
+		t.Fatalf("n=%d, mau 5", n)
+	}
+	if _, err := s.LinkBySession(ctx, "s-live", now); err != nil {
+		t.Fatalf("sesi live harus tetap: %v", err)
+	}
+	var cnt int
+	if err := s.db.QueryRow(`SELECT count(*) FROM sessions`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("sesi tersisa %d err=%v", cnt, err)
+	}
+	if err := s.db.QueryRow(`SELECT count(*) FROM links`).Scan(&cnt); err != nil || cnt != 3 {
+		t.Fatalf("link tersisa %d err=%v", cnt, err)
+	}
+	if n, _ := s.PurgeExpired(ctx, now); n != 0 {
+		t.Fatalf("kedua kali harus 0, dapat %d", n)
+	}
+}
+
+func TestInsertSessionCapsPerLink(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	a, _ := s.InsertLink(ctx, mkLink(3000, "share", time.Hour), "ha")
+	b, _ := s.InsertLink(ctx, mkLink(3001, "share", time.Hour), "hb")
+	if err := s.InsertSession(ctx, b, "b-0", t0.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 25; i++ {
+		if err := s.InsertSession(ctx, a, fmt.Sprintf("a-%d", i), t0.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var cnt int
+	if err := s.db.QueryRow(`SELECT count(*) FROM sessions WHERE link_id = ?`, a).Scan(&cnt); err != nil || cnt != 20 {
+		t.Fatalf("sesi link a = %d err=%v, mau 20", cnt, err)
+	}
+	// Yang tertua (a-0..a-4) terbuang, yang terbaru tetap.
+	if _, err := s.LinkBySession(ctx, "a-4", t0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("a-4 harus terbuang: %v", err)
+	}
+	if _, err := s.LinkBySession(ctx, "a-5", t0); err != nil {
+		t.Fatalf("a-5 harus tetap: %v", err)
+	}
+	if _, err := s.LinkBySession(ctx, "b-0", t0); err != nil {
+		t.Fatalf("sesi link lain tidak boleh terpengaruh: %v", err)
+	}
+}
+
+func TestLastTOTPStep(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	if v, err := s.LastTOTPStep(ctx); err != nil || v != -1 {
+		t.Fatalf("awal harus -1, dapat %d err=%v", v, err)
+	}
+	if err := s.SetLastTOTPStep(ctx, 58_000_000); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetLastTOTPStep(ctx, 58_000_001); err != nil {
+		t.Fatal(err)
+	}
+	if v, err := s.LastTOTPStep(ctx); err != nil || v != 58_000_001 {
+		t.Fatalf("v=%d err=%v", v, err)
+	}
+	var rows int
+	if err := s.db.QueryRow(`SELECT count(*) FROM totp_state`).Scan(&rows); err != nil || rows != 1 {
+		t.Fatalf("tabel harus satu baris: %d err=%v", rows, err)
 	}
 }

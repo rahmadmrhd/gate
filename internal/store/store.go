@@ -9,12 +9,19 @@ import (
 	"fmt"
 	"time"
 
-	_ "modernc.org/sqlite" // driver pure Go, nama driver "sqlite"
+	"modernc.org/sqlite" // driver pure Go, nama driver "sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // ErrNotFound dikembalikan bila data tidak ada atau tidak lagi berlaku
 // (hash salah, port salah, dicabut, kedaluwarsa, atau sudah terpakai).
 var ErrNotFound = errors.New("store: tidak ditemukan")
+
+// ErrPortTaken dikembalikan SetPort bila port sudah dipegang project lain.
+var ErrPortTaken = errors.New("store: port sudah dipegang project lain")
+
+// maxSessionsPerLink batas sesi per link; yang tertua dibuang bila lebih.
+const maxSessionsPerLink = 20
 
 // Link adalah satu tautan akses ke sebuah port dev. Kind: "share" atau "owner".
 type Link struct {
@@ -60,7 +67,11 @@ CREATE TABLE IF NOT EXISTS custom_commands (
 	command    TEXT    NOT NULL,
 	created_at INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS custom_commands_project ON custom_commands(project);`
+CREATE INDEX IF NOT EXISTS custom_commands_project ON custom_commands(project);
+CREATE TABLE IF NOT EXISTS totp_state (
+	id        INTEGER PRIMARY KEY CHECK (id = 1),
+	last_step INTEGER NOT NULL
+);`
 
 // Open membuka (dan membuat skema bila belum ada) database di path.
 // ":memory:" didukung untuk tes.
@@ -166,11 +177,74 @@ func (s *Store) RedeemToken(ctx context.Context, tokenHash string, port int, now
 	return l, err
 }
 
-// InsertSession menyimpan sesi (hanya hash-nya) milik sebuah link.
+// InsertSession menyimpan sesi (hanya hash-nya) milik sebuah link. Tiap link paling banyak
+// maxSessionsPerLink sesi; yang tertua dibuang (satu transaksi dengan penyisipan).
 func (s *Store) InsertSession(ctx context.Context, linkID int64, sessionHash string, expires time.Time) error {
-	_, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx,
 		`INSERT INTO sessions (link_id, session_hash, expires_at) VALUES (?,?,?)`,
-		linkID, sessionHash, unix(expires))
+		linkID, sessionHash, unix(expires)); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM sessions WHERE link_id = ? AND id NOT IN
+		 (SELECT id FROM sessions WHERE link_id = ? ORDER BY id DESC LIMIT ?)`,
+		linkID, linkID, maxSessionsPerLink); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// PurgeExpired menghapus sesi yang kedaluwarsa atau milik link yang dicabut/kedaluwarsa, lalu
+// link yang sudah kedaluwarsa lebih dari 1 hari. Mengembalikan jumlah baris yang terhapus.
+func (s *Store) PurgeExpired(ctx context.Context, now time.Time) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	n := unix(now)
+	var total int64
+	for _, q := range []struct {
+		sql  string
+		args []any
+	}{
+		{`DELETE FROM sessions WHERE expires_at <= ? OR link_id IN
+		  (SELECT id FROM links WHERE revoked_at IS NOT NULL OR expires_at <= ?)`, []any{n, n}},
+		{`DELETE FROM links WHERE expires_at < ?`, []any{n - 24*60*60}},
+	} {
+		res, err := tx.ExecContext(ctx, q.sql, q.args...)
+		if err != nil {
+			return 0, err
+		}
+		c, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		total += c
+	}
+	return total, tx.Commit()
+}
+
+// LastTOTPStep mengembalikan langkah TOTP terakhir yang diterima, atau -1 bila belum pernah.
+func (s *Store) LastTOTPStep(ctx context.Context) (int64, error) {
+	var v int64
+	err := s.db.QueryRowContext(ctx, `SELECT last_step FROM totp_state WHERE id = 1`).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return -1, nil
+	}
+	return v, err
+}
+
+// SetLastTOTPStep menyimpan langkah TOTP terakhir yang diterima (tabel satu baris).
+func (s *Store) SetLastTOTPStep(ctx context.Context, step int64) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO totp_state (id, last_step) VALUES (1, ?)
+		 ON CONFLICT(id) DO UPDATE SET last_step = excluded.last_step`, step)
 	return err
 }
 
@@ -235,11 +309,17 @@ func (s *Store) PortFor(ctx context.Context, project string) (port int, ok bool,
 	return port, true, nil
 }
 
-// SetPort menyimpan port tetap project. Galat bila port sudah dipegang project lain.
+// SetPort menyimpan port tetap project. ErrPortTaken bila port sudah dipegang project lain;
+// galat database lain dikembalikan apa adanya.
 func (s *Store) SetPort(ctx context.Context, project string, port int) error {
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO project_ports (project, port) VALUES (?, ?)
 		 ON CONFLICT(project) DO UPDATE SET port = excluded.port`, project, port)
+	var se *sqlite.Error
+	// Konflik project sudah ditangani ON CONFLICT, jadi UNIQUE yang tersisa hanya kolom port.
+	if errors.As(err, &se) && se.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE {
+		return ErrPortTaken
+	}
 	return err
 }
 

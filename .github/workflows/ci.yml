@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: Rencana shard
+    runs-on: ubuntu-latest
+    outputs:
+      shards: ${{ steps.shards.outputs.shards }}
+      count: ${{ steps.shards.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - id: shards
+        run: |
+          shards=$(bash scripts/shards.sh 4)
+          echo "shards=$shards" >> "$GITHUB_OUTPUT"
+          echo "count=$(jq length <<<"$shards")" >> "$GITHUB_OUTPUT"
+          jq . <<<"$shards"
+
+  lint:
+    name: Lint dan build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then echo "Belum diformat:"; echo "$unformatted"; exit 1; fi
+      - run: go vet ./...
+      - run: go build ./...
+
+  test:
+    name: Tes shard ${{ matrix.shard.id }}
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: go test (shard ${{ matrix.shard.id }})
+        run: go test -race -shuffle=on -count=1 ${{ matrix.shard.pkgs }}
+
+  # Satu check tetap untuk branch protection; gagal bila lint atau shard mana pun gagal.
+  ok:
+    name: CI lulus
+    if: always()
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          if [ "${{ needs.lint.result }}" != "success" ]; then exit 1; fi
+          case "${{ needs.test.result }}" in success|skipped) ;; *) exit 1 ;; esac

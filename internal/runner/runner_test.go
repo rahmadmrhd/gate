@@ -23,11 +23,26 @@ const (
 )
 
 type fakePorts struct {
-	mu sync.Mutex
-	m  map[string]int
+	mu     sync.Mutex
+	m      map[string]int
+	listen map[string]int // port listen terakhir
 }
 
-func newFakePorts() *fakePorts { return &fakePorts{m: map[string]int{}} }
+func newFakePorts() *fakePorts { return &fakePorts{m: map[string]int{}, listen: map[string]int{}} }
+
+func (f *fakePorts) LastListenPort(_ context.Context, p string) (int, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	v, ok := f.listen[p]
+	return v, ok, nil
+}
+
+func (f *fakePorts) SetLastListenPort(_ context.Context, p string, port int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.listen[p] = port
+	return nil
+}
 
 func (f *fakePorts) PortFor(_ context.Context, p string) (int, bool, error) {
 	f.mu.Lock()

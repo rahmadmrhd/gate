@@ -60,6 +60,10 @@ CREATE TABLE IF NOT EXISTS project_ports (
 	project TEXT    NOT NULL UNIQUE,
 	port    INTEGER NOT NULL UNIQUE
 );
+CREATE TABLE IF NOT EXISTS project_listen_ports (
+	project TEXT    NOT NULL PRIMARY KEY,
+	port    INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS custom_commands (
 	id         INTEGER PRIMARY KEY AUTOINCREMENT,
 	project    TEXT    NOT NULL,
@@ -321,6 +325,39 @@ func (s *Store) SetPort(ctx context.Context, project string, port int) error {
 		return ErrPortTaken
 	}
 	return err
+}
+
+// LastListenPort mengembalikan port listen terakhir yang sah milik project (bisa berbeda dari port
+// tetap bila app mengabaikan env PORT), bila pernah tercatat.
+func (s *Store) LastListenPort(ctx context.Context, project string) (port int, ok bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT port FROM project_listen_ports WHERE project = ?`, project).Scan(&port)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return port, true, nil
+}
+
+// SetLastListenPort mencatat port listen terakhir yang sah milik project (menimpa nilai lama).
+// Tidak unik antar project: dua project boleh pernah memakai port yang sama.
+func (s *Store) SetLastListenPort(ctx context.Context, project string, port int) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO project_listen_ports (project, port) VALUES (?, ?)
+		 ON CONFLICT(project) DO UPDATE SET port = excluded.port`, project, port)
+	return err
+}
+
+// TokenKnown: hash token ada di tabel links, apa pun statusnya (dicabut, kedaluwarsa, terpakai).
+// Dipakai untuk membedakan token Gate dari parameter `t` milik app dev; tidak membocorkan status.
+func (s *Store) TokenKnown(ctx context.Context, tokenHash string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM links WHERE token_hash = ?`, tokenHash).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // CustomCommand adalah perintah shell buatan pemilik untuk satu project (nama folder).

@@ -357,11 +357,11 @@ func TestLogBufferCappedByBytes(t *testing.T) {
 	}
 }
 
-// R10: commandID dicatat dan PortOf mengembalikan port tetap walau stopped.
+// R10: commandID dicatat dan PortsOf mengembalikan port tetap walau stopped.
 func TestCommandIDAndPortOf(t *testing.T) {
 	r, _, fp := newTest(t, 4)
-	if _, ok := r.PortOf(ctx(), "p"); ok {
-		t.Fatal("belum ada port")
+	if ps := r.PortsOf(ctx(), "p"); len(ps) != 0 {
+		t.Fatalf("belum ada port: %v", ps)
 	}
 	if st := r.Status(ctx(), "p"); st.CommandID != "" {
 		t.Fatalf("stopped harus tanpa CommandID: %+v", st)
@@ -380,8 +380,8 @@ func TestCommandIDAndPortOf(t *testing.T) {
 	if st.State != StateStopped || st.CommandID != "" {
 		t.Fatalf("setelah Stop: %+v", st)
 	}
-	if port, ok := r.PortOf(ctx(), "p"); !ok || port != fp.get("p") {
-		t.Fatalf("PortOf=%d,%v want %d", port, ok, fp.get("p"))
+	if ps := r.PortsOf(ctx(), "p"); len(ps) != 1 || ps[0] != fp.get("p") {
+		t.Fatalf("PortsOf=%v want [%d]", ps, fp.get("p"))
 	}
 }
 

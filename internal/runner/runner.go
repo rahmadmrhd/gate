@@ -46,7 +46,11 @@ const (
 	killWait          = 3 * time.Second  // tunggu setelah SIGKILL sebelum menyerah
 	logSettle         = time.Second      // tunggu pipa log kosong setelah grup selesai
 	restartStartLimit = 10 * time.Second // batas Start di dalam Restart
+	listenStoreLimit  = 3 * time.Second  // batas waktu menyimpan port listen terakhir
 )
+
+// orphanPoll: selang pemantauan grup yang induknya sudah selesai (var supaya tes bisa mempercepat).
+var orphanPoll = 500 * time.Millisecond
 
 var (
 	// ErrPortInUse: port tetap project sedang dipakai proses lain; port tidak dipindah diam-diam.
@@ -55,6 +59,8 @@ var (
 	ErrAlreadyRunning = errors.New("project sudah berjalan")
 	// ErrMaxReached: jumlah proses berjalan sudah sampai batas.
 	ErrMaxReached = errors.New("jumlah project berjalan sudah mencapai batas")
+	// ErrClosed: runner sedang/sudah shutdown (StopAll dipanggil); proses baru tidak boleh dimulai.
+	ErrClosed = errors.New("runner sedang shutdown")
 )
 
 // Status keadaan terkini sebuah project.
@@ -69,11 +75,14 @@ type Status struct {
 	Note      string // catatan untuk pengguna, mis. "belum listen setelah 120 detik"
 }
 
-// PortStore penyimpan port tetap per project (dipenuhi *store.Store).
+// PortStore penyimpan port tetap per project dan port listen terakhir yang sah (dipenuhi *store.Store).
 // SetPort harus mengembalikan store.ErrPortTaken bila port dipegang project lain.
+// Port listen terakhir tidak unik antar project (app boleh mengabaikan env PORT dan listen di port lain).
 type PortStore interface {
 	PortFor(ctx context.Context, project string) (int, bool, error)
 	SetPort(ctx context.Context, project string, port int) error
+	LastListenPort(ctx context.Context, project string) (int, bool, error)
+	SetLastListenPort(ctx context.Context, project string, port int) error
 }
 
 // ScanFunc memindai listener (dipenuhi discover.Scan; diinjeksi supaya tes tidak memanggil ss).
@@ -89,6 +98,10 @@ type proc struct {
 	exitErr            string
 	logRd              *os.File      // ujung baca pipa log
 	logDone            chan struct{} // ditutup saat pipa log habis (semua penulis menutupnya)
+	settleOnce         sync.Once     // settle log + tutup ujung baca hanya sekali (lihat finishLog)
+	gone               chan struct{} // ditutup saat pgid dinolkan (grup terbukti kosong)
+	goneOnce           sync.Once
+	lastListen         atomic.Int32 // port listen sah terakhir yang sudah dicatat ke store
 }
 
 func (p *proc) parentDone() bool {
@@ -114,6 +127,7 @@ func (p *proc) finished() bool {
 		return false
 	}
 	p.pgid.Store(0)
+	p.goneOnce.Do(func() { close(p.gone) })
 	return true
 }
 
@@ -132,6 +146,16 @@ func (p *proc) settleLog(d time.Duration) {
 	case <-p.logDone:
 	case <-t.C:
 	}
+}
+
+// finishLog dipanggil saat proc exited: menunggu sisa log sekali (paling lama logSettle) lalu menutup ujung
+// baca pipa. Panggilan berikutnya tidak menunggu lagi, jadi proses yang lepas grup (setsid) tapi masih
+// memegang stdout tidak membuat tiap poll status menunggu.
+func (p *proc) finishLog() {
+	p.settleOnce.Do(func() {
+		p.settleLog(logSettle)
+		_ = p.logRd.Close()
+	})
 }
 
 // closeLog melepas ujung baca pipa (menghentikan goroutine pembaca walau ada penulis yang lepas dari grup).
@@ -153,6 +177,7 @@ type Runner struct {
 	stopGrace time.Duration
 
 	startMu sync.Mutex // menserialkan Start (cek batas + alokasi port + daftar proc), tanpa menahan mu
+	closed  bool       // diset StopAll di bawah startMu: tidak ada proses baru sesudahnya
 	mu      sync.Mutex // hanya melindungi peta procs/logs; tidak dipegang saat I/O
 	procs   map[string]*proc
 	logs    map[string]*logBuf // log bertahan antar restart supaya pelanggan SSE tidak putus
@@ -202,13 +227,33 @@ func (r *Runner) allowed(port int) bool {
 	return port >= r.portMin && port <= r.portMax && !r.blocked(port)
 }
 
-// PortOf mengembalikan port tetap tersimpan sebuah project, walau project sedang stopped.
-func (r *Runner) PortOf(ctx context.Context, project string) (port int, ok bool) {
-	port, ok, err := r.ports.PortFor(ctx, project)
-	if err != nil || !ok {
-		return 0, false
+// PortsOf mengembalikan port yang pernah dipakai project untuk dibagikan, walau project sedang stopped:
+// port tetap tersimpan dan port listen terakhir yang sah (bisa berbeda bila app mengabaikan env PORT).
+// Urutan: port tetap dulu; tanpa duplikat. Kosong bila belum ada.
+func (r *Runner) PortsOf(ctx context.Context, project string) []int {
+	var out []int
+	if port, ok, err := r.ports.PortFor(ctx, project); err == nil && ok {
+		out = append(out, port)
 	}
-	return port, true
+	if port, ok, err := r.ports.LastListenPort(ctx, project); err == nil && ok && (len(out) == 0 || out[0] != port) {
+		out = append(out, port)
+	}
+	return out
+}
+
+// noteListen mencatat port listen sah (yang BEDA dari port tetap) ke store, hanya saat berubah (bukan tiap poll).
+// Nilai lama tidak dihapus saat app kembali memakai port tetap, supaya link di port lama tetap bisa dicabut.
+func (r *Runner) noteListen(project string, p *proc, port int) {
+	if port <= 0 || p.lastListen.Load() == int32(port) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), listenStoreLimit)
+	defer cancel()
+	if err := r.ports.SetLastListenPort(ctx, project, port); err != nil {
+		slog.Warn("gagal mencatat port listen terakhir", "project", project, "port", port, "err", err)
+		return
+	}
+	p.lastListen.Store(int32(port))
 }
 
 // listeningPorts: semua port yang sedang listen di alamat mana pun.
@@ -275,6 +320,9 @@ func (r *Runner) Start(ctx context.Context, project, dir string, argv []string, 
 	}
 	r.startMu.Lock()
 	defer r.startMu.Unlock()
+	if r.closed {
+		return ErrClosed
+	}
 
 	// Proses yang induknya sudah selesai tetapi grupnya masih hidup tetap dihitung berjalan
 	// (Stop-lah yang membersihkannya), jadi entri lama di sini pasti sudah benar-benar kosong.
@@ -326,7 +374,7 @@ func (r *Runner) Start(ctx context.Context, project, dir string, argv []string, 
 
 	p := &proc{
 		command: command, commandID: commandID, pid: cmd.Process.Pid, port: port,
-		startedAt: r.now(), done: make(chan struct{}), logRd: pr, logDone: make(chan struct{}),
+		startedAt: r.now(), done: make(chan struct{}), logRd: pr, logDone: make(chan struct{}), gone: make(chan struct{}),
 	}
 	p.pgid.Store(int32(cmd.Process.Pid))
 	lb := r.logFor(project)
@@ -340,6 +388,23 @@ func (r *Runner) Start(ctx context.Context, project, dir string, argv []string, 
 			p.exitErr = err.Error()
 		}
 		close(p.done)
+		// Nolkan pgid segera setelah grup kosong (PGID bisa didaur ulang sistem). Bila anggota grup yatim
+		// masih hidup, pantau ringan sampai kosong; Stop yang membunuhnya juga menutup p.gone.
+		if p.finished() {
+			return
+		}
+		tick := time.NewTicker(orphanPoll)
+		defer tick.Stop()
+		for {
+			select {
+			case <-p.gone:
+				return
+			case <-tick.C:
+				if p.finished() {
+					return
+				}
+			}
+		}
 	}()
 
 	r.mu.Lock()
@@ -388,7 +453,7 @@ func (r *Runner) statusOf(project string, p *proc, scan func() ([]discover.Liste
 	st.PID, st.Command, st.CommandID, st.Port = p.pid, p.command, p.commandID, p.port
 	pg := int(p.pgid.Load())
 	if p.finished() || pg == 0 {
-		p.settleLog(logSettle) // semua penulis sudah pergi: tunggu sisa log terbaca
+		p.finishLog() // semua penulis sudah pergi: tunggu sisa log terbaca (sekali), lalu tutup pipa
 		st.State, st.ExitErr = StateExited, p.exitErr
 		return st
 	}
@@ -420,9 +485,10 @@ func (r *Runner) statusOf(project string, p *proc, scan func() ([]discover.Liste
 	}
 	switch {
 	case ownPort: // utamakan port yang kita minta
-		st.State, st.Port = StateRunning, p.port
+		st.State, st.Port = StateRunning, p.port // sama dengan port tetap: tidak perlu dicatat
 	case len(valid) > 0:
 		st.State, st.Port = StateRunning, valid[0]
+		r.noteListen(project, p, valid[0]) // app mengabaikan env PORT: catat supaya "Cabut semua akses" tahu
 	case blockedPort > 0:
 		st.State, st.Port = StateBlocked, blockedPort
 	default:
@@ -546,6 +612,9 @@ func (r *Runner) Restart(ctx context.Context, project, dir string, argv []string
 
 // StopAll menghentikan semua proses secara paralel (dipakai saat gate shutdown).
 func (r *Runner) StopAll() {
+	r.startMu.Lock()
+	r.closed = true // Start/Restart yang datang sesudah ini ditolak; yang sudah terdaftar masuk snapshot
+	r.startMu.Unlock()
 	snap := r.snapshot()
 	var wg sync.WaitGroup
 	for n := range snap {

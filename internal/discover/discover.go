@@ -77,7 +77,7 @@ var scanOnce = func(ctx context.Context) ([]Listener, error) {
 	return ls, nil
 }
 
-// flight satu pemindaian yang sedang berjalan; semua pemanggil yang datang selama itu ikut menunggunya.
+// flight satu pemindaian; semua pemanggil yang ikut menunggu hasil yang sama.
 type flight struct {
 	done    chan struct{}
 	ls      []Listener
@@ -87,28 +87,46 @@ type flight struct {
 
 var (
 	flightMu sync.Mutex
-	current  *flight
+	running  *flight // pemindaian yang sedang berjalan
+	pending  *flight // pemindaian berikutnya, belum mulai; dibagi pemanggil yang datang saat running berjalan
 )
 
-// Scan memindai listener. Panggilan bersamaan berbagi satu proses `ss` yang sedang berjalan
-// (coalescing); tidak ada cache, jadi panggilan setelah pemindaian selesai memindai lagi dari awal.
+// startFlight menjalankan f lalu, bila ada pending, langsung memulainya. Dipanggil dengan flightMu terkunci.
+func startFlight(f *flight) {
+	running = f
+	go func() {
+		// Konteks sendiri: batalnya satu pemanggil tidak boleh menggagalkan pemanggil lain.
+		sctx, cancel := context.WithTimeout(context.Background(), scanTimeout)
+		defer cancel()
+		ls, err := scanOnce(sctx)
+		flightMu.Lock()
+		f.ls, f.err = ls, err
+		running = nil
+		if next := pending; next != nil {
+			pending = nil
+			startFlight(next)
+		}
+		flightMu.Unlock()
+		close(f.done)
+	}()
+}
+
+// Scan memindai listener. Hasil yang diterima pemanggil selalu dari pemindaian yang DIMULAI setelah
+// panggilannya: bila sudah ada pemindaian berjalan, pemanggil menunggu pemindaian berikutnya (dibagi
+// dengan pemanggil lain yang datang sebelum ia mulai), bukan hasil pemindaian yang mungkin sudah basi.
+// Tidak ada cache: panggilan setelah semuanya selesai memindai lagi dari awal.
 func Scan(ctx context.Context) ([]Listener, error) {
 	flightMu.Lock()
-	f := current
-	if f == nil {
+	var f *flight
+	switch {
+	case running == nil:
 		f = &flight{done: make(chan struct{})}
-		current = f
-		go func() {
-			// Konteks sendiri: batalnya satu pemanggil tidak boleh menggagalkan pemanggil lain.
-			sctx, cancel := context.WithTimeout(context.Background(), scanTimeout)
-			defer cancel()
-			ls, err := scanOnce(sctx)
-			flightMu.Lock()
-			f.ls, f.err = ls, err
-			current = nil
-			flightMu.Unlock()
-			close(f.done)
-		}()
+		startFlight(f)
+	case pending == nil:
+		pending = &flight{done: make(chan struct{})}
+		f = pending
+	default:
+		f = pending
 	}
 	f.waiters++
 	flightMu.Unlock()

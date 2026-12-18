@@ -360,3 +360,48 @@ func TestLastTOTPStep(t *testing.T) {
 		t.Fatalf("tabel harus satu baris: %d err=%v", rows, err)
 	}
 }
+
+func TestLastListenPort(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	if _, ok, err := s.LastListenPort(ctx, "a"); err != nil || ok {
+		t.Fatalf("belum ada: ok=%v err=%v", ok, err)
+	}
+	if err := s.SetLastListenPort(ctx, "a", 4000); err != nil {
+		t.Fatal(err)
+	}
+	// Tidak unik antar project, dan menimpa nilai lama.
+	if err := s.SetLastListenPort(ctx, "b", 4000); err != nil {
+		t.Fatalf("port sama untuk project lain harus boleh: %v", err)
+	}
+	if err := s.SetLastListenPort(ctx, "a", 4001); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok, err := s.LastListenPort(ctx, "a"); err != nil || !ok || p != 4001 {
+		t.Fatalf("a: %d %v %v", p, ok, err)
+	}
+	if p, ok, _ := s.LastListenPort(ctx, "b"); !ok || p != 4000 {
+		t.Fatalf("b: %d %v", p, ok)
+	}
+}
+
+func TestTokenKnownAnyStatus(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	if ok, err := s.TokenKnown(ctx, "nope"); err != nil || ok {
+		t.Fatalf("tak dikenal: ok=%v err=%v", ok, err)
+	}
+	id, err := s.InsertLink(ctx, mkLink(3000, "share", time.Hour), "h-known")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := s.TokenKnown(ctx, "h-known"); !ok {
+		t.Fatal("link aktif harus dikenal")
+	}
+	if err := s.Revoke(ctx, id, t0); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := s.TokenKnown(ctx, "h-known"); !ok {
+		t.Fatal("link dicabut tetap dikenal")
+	}
+}

@@ -333,3 +333,24 @@ func TestPortBlockedLaterDeniesExistingLink(t *testing.T) {
 		t.Fatalf("Exchange harus ditolak, dapat %v", err)
 	}
 }
+
+// Butir 8: KnownToken mengenali token yang pernah diterbitkan walau sudah dicabut/terpakai, dan menolak yang lain.
+func TestKnownTokenAnyStatus(t *testing.T) {
+	svc, _ := newSvc(t)
+	if svc.KnownToken(ctx, "bukan-token") {
+		t.Fatal("token asing tidak boleh dikenal")
+	}
+	tok, l, err := svc.CreateShare(ctx, 3000, "x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !svc.KnownToken(ctx, tok) {
+		t.Fatal("token aktif harus dikenal")
+	}
+	if err := svc.Revoke(ctx, l.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !svc.KnownToken(ctx, tok) {
+		t.Fatal("token dicabut tetap dikenal")
+	}
+}

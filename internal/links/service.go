@@ -120,6 +120,13 @@ func (s *Service) Authorize(ctx context.Context, port int, sessionID string) err
 	return nil
 }
 
+// KnownToken: tok adalah token Gate yang pernah diterbitkan (apa pun statusnya sekarang). Galat database
+// dianggap tidak dikenal (parameter diteruskan ke app, tanpa kredensial yang bocor).
+func (s *Service) KnownToken(ctx context.Context, tok string) bool {
+	ok, err := s.st.TokenKnown(ctx, token.Hash(tok))
+	return err == nil && ok
+}
+
 // Revoke mencabut satu link.
 func (s *Service) Revoke(ctx context.Context, id int64) error {
 	return s.st.Revoke(ctx, id, s.now())

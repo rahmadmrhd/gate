@@ -83,14 +83,37 @@ func TestDisplayName(t *testing.T) {
 	}
 }
 
-// waitersOf membaca jumlah pemanggil yang sudah ikut pemindaian yang sedang berjalan.
+// waitersOf membaca jumlah pemanggil yang sudah ikut pemindaian (yang berjalan maupun yang menunggu giliran).
 func waitersOf() int {
 	flightMu.Lock()
 	defer flightMu.Unlock()
-	if current == nil {
-		return 0
+	n := 0
+	if running != nil {
+		n += running.waiters
 	}
-	return current.waiters
+	if pending != nil {
+		n += pending.waiters
+	}
+	return n
+}
+
+// waitIdle menunggu tidak ada pemindaian berjalan/menunggu. Pemindaian `pending` yang semua pemanggilnya sudah
+// menyerah tetap berjalan; tanpa menunggu, ia bocor ke tes berikutnya dan memakai scanOnce palsu tes itu.
+func waitIdle(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		flightMu.Lock()
+		idle := running == nil && pending == nil
+		flightMu.Unlock()
+		if idle {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("pemindaian tidak kunjung selesai")
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func TestScanCoalescesConcurrentCalls(t *testing.T) {
@@ -103,6 +126,7 @@ func TestScanCoalescesConcurrentCalls(t *testing.T) {
 		return []Listener{{Port: 3000, Addr: "127.0.0.1"}}, nil
 	}
 	defer func() { scanOnce = old }()
+	defer waitIdle(t)
 
 	const n = 20
 	var wg sync.WaitGroup
@@ -127,8 +151,10 @@ func TestScanCoalescesConcurrentCalls(t *testing.T) {
 	}
 	close(release)
 	wg.Wait()
-	if c := calls.Load(); c != 1 {
-		t.Fatalf("ss dijalankan %d kali, mau 1", c)
+	// Satu pemanggil pertama memulai pemindaian; 19 lainnya datang saat itu berjalan dan berbagi
+	// SATU pemindaian berikutnya (bukan hasil pemindaian yang sudah berjalan): total 2, bukan 20.
+	if c := calls.Load(); c != 2 {
+		t.Fatalf("ss dijalankan %d kali, mau 2", c)
 	}
 	for i, r := range results {
 		if len(r) != 1 || r[0].Port != 3000 {
@@ -136,6 +162,7 @@ func TestScanCoalescesConcurrentCalls(t *testing.T) {
 		}
 	}
 	// Tanpa cache: panggilan berikutnya memindai lagi.
+	waitIdle(t)
 	scanOnce = func(context.Context) ([]Listener, error) {
 		calls.Add(1)
 		return nil, nil
@@ -143,7 +170,7 @@ func TestScanCoalescesConcurrentCalls(t *testing.T) {
 	if _, err := Scan(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if c := calls.Load(); c != 2 {
+	if c := calls.Load(); c != 3 {
 		t.Fatalf("panggilan baru harus memindai segar, calls=%d", c)
 	}
 }
@@ -153,6 +180,7 @@ func TestScanSharesError(t *testing.T) {
 	boom := errors.New("boom")
 	scanOnce = func(context.Context) ([]Listener, error) { return nil, boom }
 	defer func() { scanOnce = old }()
+	defer waitIdle(t)
 	if _, err := Scan(context.Background()); !errors.Is(err, boom) {
 		t.Fatalf("err=%v", err)
 	}
@@ -166,6 +194,7 @@ func TestScanCallerCancelDoesNotAffectOthers(t *testing.T) {
 		return []Listener{{Port: 1}}, nil
 	}
 	defer func() { scanOnce = old }()
+	defer waitIdle(t)
 
 	cctx, cancel := context.WithCancel(context.Background())
 	canceled := make(chan error, 1)
@@ -182,5 +211,40 @@ func TestScanCallerCancelDoesNotAffectOthers(t *testing.T) {
 	close(release)
 	if err := <-other; err != nil {
 		t.Fatalf("pemanggil lain harus tetap sukses: %v", err)
+	}
+}
+
+// Pemanggil yang datang saat pemindaian berjalan tidak boleh menerima hasil pemindaian itu (bisa basi):
+// ia harus memperoleh pemindaian yang dimulai setelah panggilannya.
+func TestScanNeverReturnsResultStartedBeforeCall(t *testing.T) {
+	var calls atomic.Int32
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	old := scanOnce
+	scanOnce = func(context.Context) ([]Listener, error) {
+		n := int(calls.Add(1))
+		if n == 1 {
+			close(firstStarted)
+			<-releaseFirst
+		}
+		return []Listener{{Port: n}}, nil // Port = nomor pemindaian
+	}
+	defer func() { scanOnce = old }()
+	defer waitIdle(t)
+
+	first := make(chan []Listener, 1)
+	go func() { ls, _ := Scan(context.Background()); first <- ls }()
+	<-firstStarted
+	late := make(chan []Listener, 1)
+	go func() { ls, _ := Scan(context.Background()); late <- ls }()
+	for waitersOf() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	close(releaseFirst)
+	if ls := <-first; len(ls) != 1 || ls[0].Port != 1 {
+		t.Fatalf("pemanggil pertama: %+v", ls)
+	}
+	if ls := <-late; len(ls) != 1 || ls[0].Port != 2 {
+		t.Fatalf("pemanggil susulan harus dapat pemindaian ke-2, dapat %+v", ls)
 	}
 }

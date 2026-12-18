@@ -1,0 +1,236 @@
+// Package store menyimpan link, sesi, dan port tetap project di SQLite.
+// Hanya hash token dan hash sesi yang disimpan, tidak pernah nilai mentahnya.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	_ "modernc.org/sqlite" // driver pure Go, nama driver "sqlite"
+)
+
+// ErrNotFound dikembalikan bila data tidak ada atau tidak lagi berlaku
+// (hash salah, port salah, dicabut, kedaluwarsa, atau sudah terpakai).
+var ErrNotFound = errors.New("store: tidak ditemukan")
+
+// Link adalah satu tautan akses ke sebuah port dev. Kind: "share" atau "owner".
+type Link struct {
+	ID                                   int64
+	Port                                 int
+	Project, Label, Kind                 string
+	CreatedAt, ExpiresAt, TokenExpiresAt time.Time
+	TokenUsedAt, RevokedAt               *time.Time
+}
+
+// Store membungkus koneksi SQLite.
+type Store struct{ db *sql.DB }
+
+const schema = `
+CREATE TABLE IF NOT EXISTS links (
+	id               INTEGER PRIMARY KEY AUTOINCREMENT,
+	port             INTEGER NOT NULL,
+	project          TEXT    NOT NULL,
+	label            TEXT    NOT NULL DEFAULT '',
+	token_hash       TEXT    NOT NULL UNIQUE,
+	kind             TEXT    NOT NULL CHECK (kind IN ('share','owner')),
+	created_at       INTEGER NOT NULL,
+	expires_at       INTEGER NOT NULL,
+	token_expires_at INTEGER NOT NULL,
+	token_used_at    INTEGER,
+	revoked_at       INTEGER
+);
+CREATE INDEX IF NOT EXISTS links_port ON links(port);
+CREATE TABLE IF NOT EXISTS sessions (
+	id           INTEGER PRIMARY KEY AUTOINCREMENT,
+	link_id      INTEGER NOT NULL REFERENCES links(id) ON DELETE CASCADE,
+	session_hash TEXT    NOT NULL UNIQUE,
+	expires_at   INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS project_ports (
+	project TEXT    NOT NULL UNIQUE,
+	port    INTEGER NOT NULL UNIQUE
+);`
+
+// Open membuka (dan membuat skema bila belum ada) database di path.
+// ":memory:" didukung untuk tes.
+func Open(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, err
+	}
+	// Satu koneksi saja: menghindari "database is locked" dan membuat
+	// ":memory:" konsisten (tiap koneksi baru akan punya database kosong sendiri).
+	db.SetMaxOpenConns(1)
+	for _, q := range []string{
+		`PRAGMA busy_timeout = 5000`,
+		`PRAGMA foreign_keys = ON`,
+		schema,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("store: siapkan database: %w", err)
+		}
+	}
+	return &Store{db: db}, nil
+}
+
+// Close menutup database.
+func (s *Store) Close() error { return s.db.Close() }
+
+func unix(t time.Time) int64 { return t.UTC().Unix() }
+
+func fromUnix(v int64) time.Time { return time.Unix(v, 0).UTC() }
+
+func fromNull(v sql.NullInt64) *time.Time {
+	if !v.Valid {
+		return nil
+	}
+	t := fromUnix(v.Int64)
+	return &t
+}
+
+const linkCols = `l.id, l.port, l.project, l.label, l.kind, l.created_at, l.expires_at,
+	l.token_expires_at, l.token_used_at, l.revoked_at`
+
+type scanner interface{ Scan(dest ...any) error }
+
+func scanLink(r scanner) (Link, error) {
+	var l Link
+	var created, expires, tokExp int64
+	var used, revoked sql.NullInt64
+	if err := r.Scan(&l.ID, &l.Port, &l.Project, &l.Label, &l.Kind,
+		&created, &expires, &tokExp, &used, &revoked); err != nil {
+		return Link{}, err
+	}
+	l.CreatedAt, l.ExpiresAt, l.TokenExpiresAt = fromUnix(created), fromUnix(expires), fromUnix(tokExp)
+	l.TokenUsedAt, l.RevokedAt = fromNull(used), fromNull(revoked)
+	return l, nil
+}
+
+// InsertLink menyimpan link baru beserta hash tokennya dan mengembalikan ID-nya.
+func (s *Store) InsertLink(ctx context.Context, l Link, tokenHash string) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO links (port, project, label, token_hash, kind, created_at, expires_at, token_expires_at)
+		 VALUES (?,?,?,?,?,?,?,?)`,
+		l.Port, l.Project, l.Label, tokenHash, l.Kind,
+		unix(l.CreatedAt), unix(l.ExpiresAt), unix(l.TokenExpiresAt))
+	if err != nil {
+		return 0, err
+	}
+	return res.LastInsertId()
+}
+
+// RedeemToken menukar token: hash cocok, port sama, belum dicabut, dan
+// now < TokenExpiresAt serta now < ExpiresAt. Token link "owner" sekali pakai:
+// ditandai lewat satu UPDATE ... WHERE token_used_at IS NULL, jadi dua penukaran
+// paralel hanya satu yang berhasil. Token "share" boleh dipakai berkali-kali
+// sampai kedaluwarsa. Sifat ini mengikuti kind di database, bukan pilihan pemanggil.
+// Selain itu ErrNotFound.
+func (s *Store) RedeemToken(ctx context.Context, tokenHash string, port int, now time.Time) (Link, error) {
+	const cond = `token_hash = ? AND port = ? AND revoked_at IS NULL
+		AND ? < token_expires_at AND ? < expires_at`
+	n := unix(now)
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE links SET token_used_at = ? WHERE kind = 'owner' AND token_used_at IS NULL AND `+cond,
+		n, tokenHash, port, n, n)
+	if err != nil {
+		return Link{}, err
+	}
+	c, err := res.RowsAffected()
+	if err != nil {
+		return Link{}, err
+	}
+	// Owner yang baru ditandai terpakai: baca barisnya. Selain itu hanya share yang boleh lolos
+	// (owner yang sudah terpakai tidak cocok kind = 'share').
+	kindCond := ` AND kind = 'share'`
+	if c == 1 {
+		kindCond = ` AND kind = 'owner'`
+	}
+	// token_hash unik, jadi pembacaan ini pasti baris yang sama dengan UPDATE di atas.
+	q := `SELECT ` + linkCols + ` FROM links l WHERE ` + cond + kindCond
+	l, err := scanLink(s.db.QueryRowContext(ctx, q, tokenHash, port, n, n))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Link{}, ErrNotFound
+	}
+	return l, err
+}
+
+// InsertSession menyimpan sesi (hanya hash-nya) milik sebuah link.
+func (s *Store) InsertSession(ctx context.Context, linkID int64, sessionHash string, expires time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO sessions (link_id, session_hash, expires_at) VALUES (?,?,?)`,
+		linkID, sessionHash, unix(expires))
+	return err
+}
+
+// LinkBySession mengembalikan link pemilik sesi. ErrNotFound bila sesi
+// kedaluwarsa, link dicabut, atau link kedaluwarsa.
+func (s *Store) LinkBySession(ctx context.Context, sessionHash string, now time.Time) (Link, error) {
+	n := unix(now)
+	l, err := scanLink(s.db.QueryRowContext(ctx,
+		`SELECT `+linkCols+` FROM sessions s JOIN links l ON l.id = s.link_id
+		 WHERE s.session_hash = ? AND s.expires_at > ? AND l.revoked_at IS NULL AND l.expires_at > ?`,
+		sessionHash, n, n))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Link{}, ErrNotFound
+	}
+	return l, err
+}
+
+// Revoke mencabut satu link. Mencabut link yang sudah dicabut tidak mengubah apa pun.
+func (s *Store) Revoke(ctx context.Context, linkID int64, now time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE links SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL`, unix(now), linkID)
+	return err
+}
+
+// RevokeByPort mencabut semua link (share dan owner) untuk satu port.
+func (s *Store) RevokeByPort(ctx context.Context, port int, now time.Time) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE links SET revoked_at = ? WHERE port = ? AND revoked_at IS NULL`, unix(now), port)
+	return err
+}
+
+// ListActiveShare mendaftar link share yang belum dicabut dan belum kedaluwarsa, terbaru dulu.
+func (s *Store) ListActiveShare(ctx context.Context, now time.Time) ([]Link, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+linkCols+` FROM links l
+		 WHERE l.kind = 'share' AND l.revoked_at IS NULL AND l.expires_at > ?
+		 ORDER BY l.created_at DESC, l.id DESC`, unix(now))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Link
+	for rows.Next() {
+		l, err := scanLink(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, l)
+	}
+	return out, rows.Err()
+}
+
+// PortFor mengembalikan port tetap sebuah project, bila sudah ada.
+func (s *Store) PortFor(ctx context.Context, project string) (port int, ok bool, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT port FROM project_ports WHERE project = ?`, project).Scan(&port)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return port, true, nil
+}
+
+// SetPort menyimpan port tetap project. Galat bila port sudah dipegang project lain.
+func (s *Store) SetPort(ctx context.Context, project string, port int) error {
+	_, err := s.db.ExecContext(ctx,
+		`INSERT INTO project_ports (project, port) VALUES (?, ?)
+		 ON CONFLICT(project) DO UPDATE SET port = excluded.port`, project, port)
+	return err
+}

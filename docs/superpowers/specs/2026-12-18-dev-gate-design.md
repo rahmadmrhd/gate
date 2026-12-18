@@ -96,8 +96,12 @@ Tugasnya:
 ### Model data (SQLite)
 
 - `links`: `id`, `port`, `project` (folder kerja proses saat link dibuat), `label`, `token_hash` (SHA-256 dari token acak 32 byte), `kind`
-  (`share` | `owner`), `created_at`, `expires_at` (= dibuat + 24 jam), `revoked_at`.
+  (`share` | `owner`), `created_at`, `expires_at` (= dibuat + 24 jam), `token_expires_at` (batas
+  penukaran token: 60 detik untuk `owner`, sama dengan `expires_at` untuk `share`), `token_used_at`
+  (diisi saat token sekali pakai ditukar; penukaran atomik lewat satu `UPDATE ... WHERE
+  token_used_at IS NULL`), `revoked_at`. Waktu disimpan sebagai UTC unix detik.
 - `sessions`: `id` (acak, hanya hash disimpan), `link_id`, `expires_at`.
+- `project_ports`: `project` (unik), `port` (unik); port tetap per project (lihat "Port tetap per project").
 - Token adalah string acak, **bukan** HMAC, karena pencabutan butuh database.
 
 ### Aturan akses

@@ -94,17 +94,19 @@ function externalRow(f) {
   const info = el('div', undefined, 'grow');
   info.append(el('strong', f.name), document.createTextNode(' '), el('span', 'manual', 'tag'),
     el('small', ':' + f.port + (f.cmd ? ' · ' + f.cmd : '')));
-  li.append(info, actionsFor(f.name, f.port, true, true));
+  li.append(info, actionsFor(f.name, f.port, true, f.ports));
   return li;
 }
 
-// Buka/Bagikan hanya saat project melayani (enabled); "Cabut semua akses" cukup bila port diketahui.
-function actionsFor(name, port, enabled, canRevoke) {
+// Buka/Bagikan hanya saat project melayani (enabled); "Cabut semua akses" mencabut semua port di `ports`
+// (saat stopped/exited: port tetap DAN port listen terakhir; tetap per-port, bukan per-folder).
+function actionsFor(name, port, enabled, ports) {
   const box = el('div', undefined, 'actions');
+  const revokePorts = ports && ports.length ? ports : (port > 0 ? [port] : []);
   box.append(
     button('Buka', () => openProject(port), undefined, !enabled),
     button('Bagikan', () => openShare(name, port), undefined, !enabled),
-    button('Cabut semua akses', () => revokeAll(port), 'danger', !canRevoke),
+    button('Cabut semua akses', () => revokeAll(revokePorts), 'danger', revokePorts.length === 0),
   );
   return box;
 }
@@ -153,7 +155,7 @@ function folderRow(f) {
     button('Perintah custom', () => openCustom(f.name)),
   );
   li.append(box);
-  const share = actionsFor(f.name, f.port, f.state === 'running', f.port > 0);
+  const share = actionsFor(f.name, f.port, f.state === 'running', f.ports);
   li.append(share);
   return li;
 }
@@ -205,10 +207,13 @@ async function revokeLink(id) {
   try { await api('DELETE', '/api/links/' + id); await refresh(); } catch (e) { setMsg(e.message); }
 }
 
-async function revokeAll(port) {
-  if (!confirm('Cabut semua akses ke port ' + port + '?')) return;
+async function revokeAll(ports) {
+  if (!confirm('Cabut semua akses ke port ' + ports.join(', ') + '?')) return;
   setMsg('');
-  try { await api('POST', '/api/ports/' + port + '/revoke-all', {}); await refresh(); } catch (e) { setMsg(e.message); }
+  try {
+    for (const port of ports) await api('POST', '/api/ports/' + port + '/revoke-all', {});
+    await refresh();
+  } catch (e) { setMsg(e.message); }
 }
 
 // ---- dialog bagikan ----

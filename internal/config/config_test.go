@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -167,5 +168,87 @@ func TestLoadBlocklistMergedWithDefault(t *testing.T) {
 			t.Errorf("duplikat %d di %v", p, c.Blocklist)
 		}
 		seen[p] = true
+	}
+}
+
+// Butir 10: data sisa setelah objek JSON ditolak.
+func TestLoadRejectsTrailingData(t *testing.T) {
+	good := cfgJSON()
+	for name, body := range map[string]string{
+		"objek kedua":  good + good,
+		"sampah":       good + " xyz",
+		"koma":         good + ",",
+		"kurung tutup": good + "}",
+	} {
+		if _, err := Load(write(t, body)); err == nil {
+			t.Errorf("%s: data sisa harus galat", name)
+		}
+	}
+	if _, err := Load(write(t, good+"\n\n  \t")); err != nil {
+		t.Errorf("spasi/newline di akhir harus boleh: %v", err)
+	}
+}
+
+func TestLoadRejectsShortTOTPSecret(t *testing.T) {
+	body := `{"domain":"x.com","password_hash":"` + testHash + `","totp_secret":"GEZDGNBVGY3TQO"}` // 8 byte
+	if _, err := Load(write(t, body)); err == nil {
+		t.Fatal("secret 8 byte harus galat")
+	}
+	body = `{"domain":"x.com","password_hash":"` + testHash + `","totp_secret":"GEZDGNBVGY3TQOJQ"}` // 10 byte
+	if _, err := Load(write(t, body)); err != nil {
+		t.Fatalf("secret 10 byte harus sah: %v", err)
+	}
+}
+
+func TestLoadValidatesHostnames(t *testing.T) {
+	bad := []string{"https://x.com", "x.com/", "x.com:443", "x.com/path", "x_y.com", "x .com", "-x.com", "x-.com", "x..com", "x.com.", "", "*.x.com", "x.com?a=1"}
+	for _, d := range bad {
+		if d == "" {
+			continue // domain kosong ditolak oleh pemeriksaan wajib-isi
+		}
+		for _, field := range []string{"domain", "gate_host"} {
+			var body string
+			if field == "domain" {
+				body = `{"domain":"` + d + `","password_hash":"` + testHash + `","totp_secret":"` + testSecret + `"}`
+			} else {
+				body = cfgJSON(`"gate_host":"` + d + `"`)
+			}
+			if _, err := Load(write(t, body)); err == nil {
+				t.Errorf("%s=%q harus galat", field, d)
+			}
+		}
+	}
+	for _, d := range []string{"x.com", "dev.example.co.id", "localhost", "a-b.c1.test", "X.COM"} {
+		if _, err := Load(write(t, cfgJSON(`"gate_host":"gate.`+d+`"`))); err != nil {
+			t.Errorf("gate_host gate.%s sah ditolak: %v", d, err)
+		}
+	}
+}
+
+func TestLoadValidatesCookieNames(t *testing.T) {
+	q := func(v string) string { b, _ := json.Marshal(v); return string(b) } // JSON string yang benar untuk karakter apa pun
+	for _, n := range []string{"a b", "a;b", "a=b", "a,b", `a"b`, "a/b", "a(b)", "é", "a\tb", `a\b`, "a\x00b"} {
+		for _, field := range []string{"owner_cookie", "access_cookie"} {
+			// Pastikan JSON-nya sendiri sah: kalau tidak, tes lolos karena alasan yang salah.
+			if _, err := Load(write(t, cfgJSON(`"`+field+`":`+q("ok_name")))); err != nil {
+				t.Fatalf("setup: %v", err)
+			}
+			if _, err := Load(write(t, cfgJSON(`"`+field+`":`+q(n)))); err == nil {
+				t.Errorf("%s=%q harus galat", field, n)
+			}
+		}
+	}
+	for _, n := range []string{"gate_s", "Gate-S.1", "!#$%&'*+-.^_`|~", "__Host-gate"} {
+		body := cfgJSON(`"owner_cookie":`+q(n), `"access_cookie":`+q(n+"x"))
+		if _, err := Load(write(t, body)); err != nil {
+			t.Errorf("nama cookie sah %q ditolak: %v", n, err)
+		}
+	}
+}
+
+// config.example.json: placeholder password_hash/totp_secret tetap ditolak Load (harus diganti dulu).
+func TestExampleConfigPlaceholdersRejected(t *testing.T) {
+	if _, err := Load("../../config.example.json"); err == nil {
+		t.Fatal("config.example.json dengan placeholder harus ditolak Load")
 	}
 }

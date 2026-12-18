@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -45,38 +46,39 @@ const (
 )
 
 var (
-	// argonSlots membatasi verifikasi argon2 yang jalan bersamaan (tiap satu ~32 MiB),
+	// loginSlots membatasi verifikasi argon2 dari Login publik yang jalan bersamaan (tiap satu ~32 MiB),
 	// supaya banjir login tidak menghabiskan memori/CPU VPS.
-	argonSlots = make(chan struct{}, 2)
+	loginSlots = make(chan struct{}, 2)
+	// ownerSlots: slot terpisah untuk CheckPassword (pemilik yang sudah login, mis. ubah custom command),
+	// supaya banjir login publik tidak ikut memblokir pemilik, dan sebaliknya.
+	ownerSlots = make(chan struct{}, 1)
 	// slotWait: lama menunggu slot sebelum menyerah dengan ErrRateLimited (var supaya bisa dipercepat di tes).
 	slotWait = 2 * time.Second
 )
 
 // acquireSlot menunggu slot verifikasi argon2; false bila tidak dapat dalam slotWait.
-func acquireSlot() bool {
+func acquireSlot(slots chan struct{}) bool {
 	select {
-	case argonSlots <- struct{}{}:
+	case slots <- struct{}{}:
 		return true
 	default:
 	}
 	tm := time.NewTimer(slotWait)
 	defer tm.Stop()
 	select {
-	case argonSlots <- struct{}{}:
+	case slots <- struct{}{}:
 		return true
 	case <-tm.C:
 		return false
 	}
 }
 
-func releaseSlot() { <-argonSlots }
-
 // verifyLimited menjalankan Verify di bawah batas slot; ok=false bila slot tidak didapat.
-func verifyLimited(hash, pw string) (match, ok bool) {
-	if !acquireSlot() {
+func verifyLimited(slots chan struct{}, hash, pw string) (match, ok bool) {
+	if !acquireSlot(slots) {
 		return false, false
 	}
-	defer releaseSlot()
+	defer func() { <-slots }()
 	return Verify(hash, pw), true
 }
 
@@ -108,31 +110,53 @@ func HashPassword(pw string) (string, error) {
 		base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key)), nil
 }
 
-// parseHash menguraikan hash PHC argon2id dan memeriksa batas parameternya, tanpa menghitung argon2.
+const (
+	minHashSalt = 8  // byte; argon2 menganjurkan >= 8 (RFC 9106 menyarankan 16)
+	minHashKey  = 16 // byte keluaran hash
+)
+
+// parseHash menguraikan hash PHC argon2id dan memeriksa bentuk serta batas parameternya dengan ketat
+// (tanpa sisa karakter), tanpa menghitung argon2.
 func parseHash(hash string) (m, t uint32, p uint8, salt, want []byte, ok bool) {
 	parts := strings.Split(hash, "$")
 	if len(parts) != 6 || parts[0] != "" || parts[1] != "argon2id" {
 		return
 	}
-	var version int
-	if n, err := fmt.Sscanf(parts[2], "v=%d", &version); n != 1 || err != nil || version != argon2.Version {
+	if parts[2] != fmt.Sprintf("v=%d", argon2.Version) {
 		return
 	}
-	if n, err := fmt.Sscanf(parts[3], "m=%d,t=%d,p=%d", &m, &t, &p); n != 3 || err != nil {
+	// Persis "m=<n>,t=<n>,p=<n>": sisa karakter (mis. "p=2,extra") membuat hash ditolak.
+	kv := strings.Split(parts[3], ",")
+	if len(kv) != 3 {
+		return
+	}
+	num := func(s, key string, bits int) (uint64, bool) {
+		v, found := strings.CutPrefix(s, key+"=")
+		if !found || v == "" {
+			return 0, false
+		}
+		n, err := strconv.ParseUint(v, 10, bits)
+		return n, err == nil
+	}
+	mm, ok1 := num(kv[0], "m", 32)
+	tt, ok2 := num(kv[1], "t", 32)
+	pp, ok3 := num(kv[2], "p", 8)
+	if !ok1 || !ok2 || !ok3 {
 		return
 	}
 	// Batas waras supaya hash rusak tidak menghabiskan memori/CPU.
-	if m == 0 || m > 1<<20 || t == 0 || t > 20 || p == 0 {
+	if mm == 0 || mm > 1<<20 || tt == 0 || tt > 20 || pp == 0 {
 		return
 	}
+	enc := base64.RawStdEncoding.Strict()
 	var err error
-	if salt, err = base64.RawStdEncoding.DecodeString(parts[4]); err != nil || len(salt) == 0 {
+	if salt, err = enc.DecodeString(parts[4]); err != nil || len(salt) < minHashSalt {
 		return
 	}
-	if want, err = base64.RawStdEncoding.DecodeString(parts[5]); err != nil || len(want) == 0 {
+	if want, err = enc.DecodeString(parts[5]); err != nil || len(want) < minHashKey {
 		return
 	}
-	return m, t, p, salt, want, true
+	return uint32(mm), uint32(tt), uint8(pp), salt, want, true
 }
 
 // ValidHash: hash berformat argon2id yang sah dengan parameter dalam batas (tanpa menghitung argon2).
@@ -141,10 +165,13 @@ func ValidHash(hash string) bool {
 	return ok
 }
 
-// ValidSecret: secret TOTP base32 yang bisa dibaca.
+// minSecretBytes: panjang minimum secret TOTP (80 bit; 16 karakter base32 = 10 byte).
+const minSecretBytes = 10
+
+// ValidSecret: secret TOTP base32 yang bisa dibaca dan cukup panjang (>= 10 byte).
 func ValidSecret(s string) bool {
-	_, ok := decodeSecret(s)
-	return ok
+	key, ok := decodeSecret(s)
+	return ok && len(key) >= minSecretBytes
 }
 
 // Verify mencocokkan password dengan hash ter-encode. Hash rusak -> false.
@@ -226,6 +253,13 @@ func (a *Auth) WithStepStore(s StepStore) *Auth {
 		slog.Warn("ownerauth: gagal memuat langkah TOTP terakhir", "err", err)
 		step = -1
 	}
+	// Langkah tersimpan yang jauh di depan jam sekarang (jam VPS pernah melompat maju, atau data rusak) akan
+	// menolak semua kode sampai waktu menyusul: abaikan. Toleransi +1 = kode dari langkah depan yang sah.
+	if cur := stepOf(a.now()); step > cur+1 {
+		slog.Warn("ownerauth: langkah TOTP tersimpan lebih maju dari jam sekarang, diabaikan",
+			"tersimpan", step, "sekarang", cur)
+		step = -1
+	}
 	a.mu.Lock()
 	a.steps = s
 	a.lastStep = step
@@ -298,7 +332,7 @@ func (a *Auth) CheckPassword(ip, password string) error {
 	if err != nil {
 		return err
 	}
-	match, ok := verifyLimited(a.hash, password)
+	match, ok := verifyLimited(ownerSlots, a.hash, password)
 	if !ok { // tidak sempat diverifikasi: bukan kegagalan pengguna, jangan dihitung
 		a.mu.Lock()
 		a.release(ip, at)
@@ -322,7 +356,7 @@ func (a *Auth) Login(ip, password, totp string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	pwOK, ok := verifyLimited(a.hash, password) // selalu dihitung: waktu tidak membocorkan faktor mana yang salah
+	pwOK, ok := verifyLimited(loginSlots, a.hash, password) // selalu dihitung: waktu tidak membocorkan faktor mana yang salah
 	if !ok {
 		a.mu.Lock()
 		a.release(ip, at)

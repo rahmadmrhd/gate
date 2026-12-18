@@ -33,7 +33,7 @@ type projectRunner interface {
 	Restart(ctx context.Context, project, dir string, argv []string, shell, commandID string) error
 	Status(ctx context.Context, project string) runner.Status
 	StatusAll(ctx context.Context) map[string]runner.Status
-	PortOf(ctx context.Context, project string) (port int, ok bool)
+	PortsOf(ctx context.Context, project string) []int
 	Subscribe(project string) (history []string, live <-chan string, cancel func())
 }
 
@@ -62,6 +62,7 @@ type folderJSON struct {
 	Name      string        `json:"name"`
 	State     runner.State  `json:"state"`
 	Port      int           `json:"port"`
+	Ports     []int         `json:"ports"` // port yang dicabut "Cabut semua akses" (stopped/exited: port tetap + listen terakhir)
 	PID       int           `json:"pid"`
 	Note      string        `json:"note"`
 	ExitErr   string        `json:"exitErr"`
@@ -73,6 +74,7 @@ type folderJSON struct {
 type externalJSON struct {
 	Name     string `json:"name"`
 	Port     int    `json:"port"`
+	Ports    []int  `json:"ports"`
 	Cmd      string `json:"cmd"`
 	External bool   `json:"external"`
 }
@@ -137,15 +139,19 @@ func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
 			if (st.State == runner.StateRunning || st.State == runner.StateBlocked) && st.Port > 0 {
 				owned[st.Port] = true
 			}
-			port := st.Port
+			port, ports := st.Port, []int{}
+			if st.Port > 0 {
+				ports = append(ports, st.Port)
+			}
 			if st.State == runner.StateStopped || st.State == runner.StateExited {
-				// Port tetap tersimpan walau project mati, supaya "Cabut semua akses" tetap bisa dipakai.
-				if fp, ok := g.runner.PortOf(ctx, p.Name); ok {
-					port = fp
+				// Port tetap DAN port listen terakhir tersimpan walau project mati (app boleh mengabaikan
+				// env PORT, dan link dibuat untuk port listen itu), supaya "Cabut semua akses" tetap tepat.
+				if saved := g.runner.PortsOf(ctx, p.Name); len(saved) > 0 {
+					port, ports = saved[0], saved
 				}
 			}
 			out = append(out, folderJSON{
-				Name: p.Name, State: st.State, Port: port, PID: st.PID,
+				Name: p.Name, State: st.State, Port: port, Ports: ports, PID: st.PID,
 				Note: st.Note, ExitErr: st.ExitErr, CommandID: st.CommandID, Commands: cmds,
 			})
 		}
@@ -156,7 +162,7 @@ func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
 	}
 	for _, l := range discover.Eligible(ls, g.cfg.PortAllowed) {
 		if !owned[l.Port] {
-			out = append(out, externalJSON{Name: discover.DisplayName(l.Project), Port: l.Port, Cmd: l.Cmd, External: true})
+			out = append(out, externalJSON{Name: discover.DisplayName(l.Project), Port: l.Port, Ports: []int{l.Port}, Cmd: l.Cmd, External: true})
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -197,6 +203,8 @@ func runnerErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusConflict, "project sudah berjalan")
 	case errors.Is(err, runner.ErrMaxReached):
 		writeErr(w, http.StatusTooManyRequests, "jumlah project berjalan sudah mencapai batas")
+	case errors.Is(err, runner.ErrClosed):
+		writeErr(w, http.StatusServiceUnavailable, "gate sedang shutdown")
 	default:
 		slog.Error("runner", "err", err)
 		writeErr(w, http.StatusInternalServerError, "gagal menjalankan project")

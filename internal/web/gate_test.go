@@ -476,3 +476,46 @@ func TestDispatchByForwardedHost(t *testing.T) {
 		}
 	}
 }
+
+// Butir N1: Sec-Fetch-Site lintas situs ditolak 403 untuk semua method; same-origin/none/tanpa header lolos.
+func TestOwnerRejectsCrossSiteFetch(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	do := func(method, site string) int {
+		path := "/api/links"
+		if method == "DELETE" {
+			path += "/1"
+		}
+		r := httptest.NewRequest(method, path, strings.NewReader(`{}`))
+		if method != "GET" {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		if site != "-" {
+			r.Header.Set("Sec-Fetch-Site", site)
+		}
+		r.AddCookie(c)
+		w := httptest.NewRecorder()
+		e.h.ServeHTTP(w, r)
+		return w.Code
+	}
+	for _, m := range []string{"GET", "POST", "DELETE"} {
+		for _, site := range []string{"cross-site", "same-site", "bogus", ""} {
+			if got := do(m, site); got != 403 {
+				t.Errorf("%s Sec-Fetch-Site=%q: %d, mau 403", m, site, got)
+			}
+		}
+	}
+	for _, site := range []string{"same-origin", "none", "-"} {
+		if got := do("GET", site); got != 200 {
+			t.Errorf("GET Sec-Fetch-Site=%q: %d, mau 200", site, got)
+		}
+	}
+	// Tanpa cookie + lintas situs tetap ditolak (tidak membocorkan apa pun).
+	r := httptest.NewRequest("GET", "/api/folders", nil)
+	r.Header.Set("Sec-Fetch-Site", "cross-site")
+	w := httptest.NewRecorder()
+	e.h.ServeHTTP(w, r)
+	if w.Code != 403 {
+		t.Errorf("tanpa cookie lintas situs: %d", w.Code)
+	}
+}

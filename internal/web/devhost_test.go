@@ -15,7 +15,7 @@ import (
 const (
 	testHost = "3000-dev.example.com"
 	goodSID  = "sid-ok"
-	goodTok  = "tok-ok"
+	goodTok  = "tok-ok-012345678901234567890123456789012345" // 43 karakter: berbentuk token Gate
 )
 
 // fakeSvc: hanya (port 3000, goodSID) dan (port 3000, goodTok) yang lolos.
@@ -38,6 +38,11 @@ func (f *fakeSvc) Exchange(_ context.Context, port int, tok string) (string, tim
 		return goodSID, f.exp, nil
 	}
 	return "", time.Time{}, links.ErrDenied
+}
+
+// KnownToken: hanya goodTok dan tokShape (token Gate yang sudah tak berlaku) yang pernah diterbitkan.
+func (f *fakeSvc) KnownToken(_ context.Context, tok string) bool {
+	return tok == goodTok || tok == tokShape
 }
 
 func newDev(cookie string) (http.Handler, *fakeSvc) {
@@ -275,4 +280,88 @@ func TestCookieNameFromConfig(t *testing.T) {
 	}
 	// cookie dengan nama bawaan tidak dibaca
 	isDenied(t, do(h, "/_auth", testHost, "", "gate_s", goodSID))
+}
+
+func TestGoodTokHasTokenShape(t *testing.T) {
+	if !isTokenShape(goodTok) {
+		t.Fatalf("goodTok %q (%d) harus berbentuk token", goodTok, len(goodTok))
+	}
+}
+
+// Butir 8: parameter `t` berbentuk token tetapi TIDAK dikenal tabel links milik app dev: diteruskan apa adanya.
+func TestUnknownTokenShapedParamIsPassedToApp(t *testing.T) {
+	h, _ := newDev("gate_s")
+	unknown := strings.Repeat("Z", 43)
+	if !isTokenShape(unknown) {
+		t.Fatal("setup")
+	}
+	// Dengan cookie sah: 204 (lanjut ke app), bukan dipaksa lewat @exchange.
+	if w := do(h, "/_auth", testHost, "/x?t="+unknown, "gate_s", goodSID); w.Code != 204 {
+		t.Fatalf("t milik app harus lolos: %d", w.Code)
+	}
+	// Tanpa cookie tetap 401, dan /exchange tidak menukar apa pun (tidak ada token Gate): 401, bukan 302.
+	isDenied(t, do(h, "/_auth", testHost, "/x?t="+unknown, "", ""))
+	isDenied(t, do(h, "/exchange", testHost, "/x?t="+unknown, "", ""))
+	// Token Gate yang dikenal (walau sudah tak berlaku) tetap memaksa lewat @exchange.
+	isDenied(t, do(h, "/_auth", testHost, "/x?t="+tokShape, "gate_s", goodSID))
+}
+
+func TestSplitTokenPicksFirstGateTokenAndDropsAllT(t *testing.T) {
+	isGate := func(v string) bool { return v == goodTok }
+	// t milik app di depan, token Gate di belakang: token Gate dipilih, semua t dibuang.
+	tok, rest := splitToken("t=1700000000000&x=1&t="+goodTok+"&y=2&t=zzz", isGate)
+	if tok != goodTok || rest != "x=1&y=2" {
+		t.Fatalf("tok=%q rest=%q", tok, rest)
+	}
+	// Tanpa token Gate: tok kosong.
+	if tok, _ := splitToken("t=1&t=2", isGate); tok != "" {
+		t.Fatalf("tok=%q", tok)
+	}
+	// Dua token Gate: yang pertama.
+	g2 := func(v string) bool { return v == "a" || v == "b" }
+	if tok, _ := splitToken("t=b&t=a", g2); tok != "b" {
+		t.Fatalf("tok=%q", tok)
+	}
+}
+
+// Butir N4 lewat handler: t milik app (non-token) mendahului token Gate yang sah: tetap ditukar.
+func TestExchangePicksGateTokenAmongMultipleT(t *testing.T) {
+	h, _ := newDev("gate_s")
+	w := do(h, "/exchange", testHost, "/a?t=123&x=1&t="+goodTok, "", "")
+	if w.Code != 302 || w.Header().Get("Location") != "/a?x=1" {
+		t.Fatalf("%d %q", w.Code, w.Header().Get("Location"))
+	}
+}
+
+// Butir 7b: lebih dari satu cookie akses di header Cookie mentah ditolak walau salah satunya sah.
+func TestDuplicateAccessCookieDenied(t *testing.T) {
+	h, _ := newDev("gate_s")
+	mk := func(path, uri string, cookies ...string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", path, nil)
+		r.Header.Set("X-Forwarded-Host", testHost)
+		r.Header.Set("X-Original-URI", uri)
+		for _, c := range cookies {
+			r.Header.Add("Cookie", c)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	if w := mk("/_auth", "/", "gate_s="+goodSID); w.Code != 204 {
+		t.Fatalf("satu cookie sah harus lolos: %d", w.Code)
+	}
+	for _, cs := range map[string][]string{
+		"satu baris, sah dulu":  {"gate_s=" + goodSID + "; a=1; gate_s=lain"},
+		"satu baris, sah kedua": {"gate_s=lain; gate_s=" + goodSID},
+		"dua baris Cookie":      {"gate_s=" + goodSID, "gate_s=lain"},
+		"tanpa spasi pemisah":   {"gate_s=" + goodSID + ";gate_s=lain"},
+	} {
+		isDenied(t, mk("/_auth", "/", cs...))
+	}
+	// Penukaran token sah pun ditolak bila sudah ada dua cookie akses.
+	isDenied(t, mk("/exchange", "/?t="+goodTok, "gate_s=a; gate_s=b"))
+	// Nama mirip tidak dihitung.
+	if w := mk("/_auth", "/", "xgate_s=1; gate_s="+goodSID+"; gate_s_x=2"); w.Code != 204 {
+		t.Fatalf("nama mirip tidak boleh dihitung: %d", w.Code)
+	}
 }

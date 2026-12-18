@@ -301,19 +301,19 @@ func TestIPv6SamePrefixSharesLimit(t *testing.T) {
 	}
 }
 
-// penuhiSlot mengisi semua slot argon dan mempersingkat waktu tunggu selama tes.
-func penuhiSlot(t *testing.T) (lepas func()) {
+// penuhiSlot mengisi semua slot argon di kumpulan slots dan mempersingkat waktu tunggu selama tes.
+func penuhiSlot(t *testing.T, slots chan struct{}) (lepas func()) {
 	t.Helper()
 	oldWait := slotWait
 	slotWait = 20 * time.Millisecond
-	for i := 0; i < cap(argonSlots); i++ {
-		argonSlots <- struct{}{}
+	for i := 0; i < cap(slots); i++ {
+		slots <- struct{}{}
 	}
 	var once sync.Once
 	lepas = func() {
 		once.Do(func() {
-			for i := 0; i < cap(argonSlots); i++ {
-				<-argonSlots
+			for i := 0; i < cap(slots); i++ {
+				<-slots
 			}
 		})
 	}
@@ -323,7 +323,8 @@ func penuhiSlot(t *testing.T) (lepas func()) {
 
 func TestArgonSlotsFullRateLimitedWithoutConsumingAttempts(t *testing.T) {
 	a, c := newTestAuth(t)
-	lepas := penuhiSlot(t)
+	lepasLogin := penuhiSlot(t, loginSlots)
+	lepasOwner := penuhiSlot(t, ownerSlots)
 	code := TOTPCode(rfcSecret, c.now())
 	for i := 0; i < 8; i++ { // lebih dari batas 5: percobaan yang tak sempat diverifikasi tidak dihitung
 		if _, err := a.Login("1.1.1.1", "rahasia", code); err != ErrRateLimited {
@@ -333,7 +334,8 @@ func TestArgonSlotsFullRateLimitedWithoutConsumingAttempts(t *testing.T) {
 			t.Fatalf("CheckPassword slot penuh: %v", err)
 		}
 	}
-	lepas()
+	lepasOwner()
+	lepasLogin()
 	if _, err := a.Login("1.1.1.1", "rahasia", code); err != nil {
 		t.Fatalf("setelah slot lega: %v", err)
 	}
@@ -440,12 +442,106 @@ func TestValidHashAndSecret(t *testing.T) {
 			t.Errorf("hash tak sah diterima: %q", bad)
 		}
 	}
-	if !ValidSecret(rfcSecret) || !ValidSecret("gezd gndv-gy3t") {
+	if !ValidSecret(rfcSecret) || !ValidSecret("gezd gnbv-gy3t qojq") {
 		t.Fatal("secret sah ditolak")
 	}
 	for _, bad := range []string{"", "s", "!!!!", "1890"} {
 		if ValidSecret(bad) {
 			t.Errorf("secret tak sah diterima: %q", bad)
+		}
+	}
+}
+
+// Butir 14: slot Login publik dan slot CheckPassword pemilik terpisah; satu penuh tidak memblokir yang lain.
+func TestOwnerAndLoginSlotsAreIndependent(t *testing.T) {
+	a, c := newTestAuth(t)
+	code := TOTPCode(rfcSecret, c.now())
+
+	lepas := penuhiSlot(t, loginSlots) // banjir login publik
+	if err := a.CheckPassword("2.2.2.2", "rahasia"); err != nil {
+		t.Fatalf("CheckPassword tidak boleh terblokir slot Login: %v", err)
+	}
+	if _, err := a.Login("1.1.1.1", "rahasia", code); err != ErrRateLimited {
+		t.Fatalf("Login harus tertahan: %v", err)
+	}
+	lepas()
+
+	lepas = penuhiSlot(t, ownerSlots) // pemilik sedang memverifikasi
+	if _, err := a.Login("3.3.3.3", "rahasia", code); err != nil {
+		t.Fatalf("Login tidak boleh terblokir slot pemilik: %v", err)
+	}
+	if err := a.CheckPassword("2.2.2.2", "rahasia"); err != ErrRateLimited {
+		t.Fatalf("CheckPassword harus tertahan: %v", err)
+	}
+	lepas()
+}
+
+// Butir 9: langkah TOTP tersimpan yang jauh di depan jam sekarang diabaikan (tidak mengunci pemilik).
+func TestStepStoreFutureStepIgnored(t *testing.T) {
+	a, c := newTestAuth(t)
+	cur := stepOf(c.now())
+	st := &fakeStepStore{step: cur + 1000}
+	a.WithStepStore(st)
+	if a.lastStep != -1 {
+		t.Fatalf("langkah masa depan harus diabaikan, lastStep=%d", a.lastStep)
+	}
+	if _, err := a.Login("1.1.1.1", "rahasia", TOTPCode(rfcSecret, c.now())); err != nil {
+		t.Fatalf("login harus bisa walau store berisi langkah masa depan: %v", err)
+	}
+	if st.step != cur {
+		t.Fatalf("login berhasil harus menimpa langkah tersimpan: %d, mau %d", st.step, cur)
+	}
+	// Batas: cur+1 masih dipercaya (kode sah dari langkah depan), cur+2 diabaikan.
+	b, _ := newTestAuth(t)
+	b.WithStepStore(&fakeStepStore{step: cur + 1})
+	if b.lastStep != cur+1 {
+		t.Fatalf("cur+1 harus dimuat, lastStep=%d", b.lastStep)
+	}
+	d, _ := newTestAuth(t)
+	d.WithStepStore(&fakeStepStore{step: cur + 2})
+	if d.lastStep != -1 {
+		t.Fatalf("cur+2 harus diabaikan, lastStep=%d", d.lastStep)
+	}
+}
+
+// Butir 10: hash PHC dibaca ketat; sampah di akhir dan salt/hash terlalu pendek ditolak.
+func TestParseHashStrict(t *testing.T) {
+	salt := "c2FsdHNhbHRzYWx0"                // 12 byte
+	key := "aGFzaGhhc2hoYXNoaGFzaGhhc2hoYXNo" // 24 byte
+	ok := "$argon2id$v=19$m=32768,t=3,p=2$" + salt + "$" + key
+	if !ValidHash(ok) {
+		t.Fatal("hash sah ditolak")
+	}
+	for name, bad := range map[string]string{
+		"sampah di versi":     "$argon2id$v=19xxx$m=32768,t=3,p=2$" + salt + "$" + key,
+		"sampah di parameter": "$argon2id$v=19$m=32768,t=3,p=2,extra$" + salt + "$" + key,
+		"sampah di akhir p":   "$argon2id$v=19$m=32768,t=3,p=2x$" + salt + "$" + key,
+		"urutan parameter":    "$argon2id$v=19$t=3,m=32768,p=2$" + salt + "$" + key,
+		"tanda plus":          "$argon2id$v=19$m=+32768,t=3,p=2$" + salt + "$" + key,
+		"salt 7 byte":         "$argon2id$v=19$m=32768,t=3,p=2$eHh4eHh4eA$" + key,
+		"hash 15 byte":        "$argon2id$v=19$m=32768,t=3,p=2$" + salt + "$eHh4eHh4eHh4eHh4eHh4",
+		"p di luar uint8":     "$argon2id$v=19$m=32768,t=3,p=256$" + salt + "$" + key,
+		"padding base64":      "$argon2id$v=19$m=32768,t=3,p=2$" + salt + "=$" + key,
+	} {
+		if ValidHash(bad) {
+			t.Errorf("%s: hash tak sah diterima: %q", name, bad)
+		}
+	}
+	// 8 byte salt dan 16 byte hash tepat di batas: sah.
+	if !ValidHash("$argon2id$v=19$m=32768,t=3,p=2$eHh4eHh4eHg$eHh4eHh4eHh4eHh4eHh4eA") {
+		t.Error("batas bawah salt 8 byte / hash 16 byte harus sah")
+	}
+}
+
+func TestValidSecretMinLength(t *testing.T) {
+	for _, bad := range []string{"GEZDGNBVGY3TQO", "GEZDGNBVGY3TQ", "MFRGGZDF"} { // 8, 8, 5 byte
+		if ValidSecret(bad) {
+			t.Errorf("secret pendek diterima: %q", bad)
+		}
+	}
+	for _, good := range []string{"GEZDGNBVGY3TQOJQ", "gezd gnbv-gy3t qojq", rfcSecret} { // 10, 10, 20 byte
+		if !ValidSecret(good) {
+			t.Errorf("secret sah ditolak: %q", good)
 		}
 	}
 }

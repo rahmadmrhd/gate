@@ -15,6 +15,7 @@ import (
 type accessService interface {
 	Authorize(ctx context.Context, port int, sessionID string) error
 	Exchange(ctx context.Context, port int, tok string) (string, time.Time, error)
+	KnownToken(ctx context.Context, tok string) bool
 }
 
 var _ accessService = (*links.Service)(nil)
@@ -54,8 +55,9 @@ func (h *devHost) auth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// URL yang membawa token Gate harus lewat @exchange walau cookie sudah valid;
-	// kalau tidak, token (kredensial) bisa terbawa ke aplikasi dev (Referer, log, dll).
-	if _, rawQuery, _ := strings.Cut(r.Header.Get("X-Original-URI"), "?"); hasTokenParam(rawQuery) {
+	// kalau tidak, token (kredensial) bisa terbawa ke aplikasi dev (Referer, log, dll). Hanya token yang
+	// dikenal tabel links yang dihitung; parameter `t` milik app diteruskan apa adanya.
+	if _, rawQuery, _ := strings.Cut(r.Header.Get("X-Original-URI"), "?"); h.hasGateToken(r.Context(), rawQuery) {
 		deny(w)
 		return
 	}
@@ -67,8 +69,17 @@ func (h *devHost) auth(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// authorized: request membawa cookie akses yang lolos Authorize untuk port itu.
+// hasGateToken: ada parameter `t` yang merupakan token Gate (lihat isGateToken).
+func (h *devHost) hasGateToken(ctx context.Context, rawQuery string) bool {
+	tok, _ := splitToken(rawQuery, func(v string) bool { return h.isGateToken(ctx, v) })
+	return tok != ""
+}
+
+// authorized: request membawa tepat satu cookie akses yang lolos Authorize untuk port itu.
 func (h *devHost) authorized(r *http.Request, port int) bool {
+	if h.dupAccessCookie(r) {
+		return false
+	}
 	c, err := r.Cookie(h.cfg.AccessCookie)
 	return err == nil && c.Value != "" && h.svc.Authorize(r.Context(), port, c.Value) == nil
 }
@@ -80,8 +91,8 @@ func (h *devHost) exchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path, rawQuery, _ := strings.Cut(r.Header.Get("X-Original-URI"), "?")
-	tok, rest := splitToken(rawQuery)
-	if tok == "" {
+	tok, rest := splitToken(rawQuery, func(v string) bool { return h.isGateToken(r.Context(), v) })
+	if tok == "" || h.dupAccessCookie(r) {
 		deny(w)
 		return
 	}
@@ -121,17 +132,6 @@ func (h *devHost) redirectClean(w http.ResponseWriter, path, rest string) {
 // tokenLen: panjang token Gate (32 byte base64url tanpa padding).
 const tokenLen = 43
 
-// hasTokenParam: ada parameter `t` yang nilainya berbentuk token Gate. Parameter `t` lain
-// (mis. timestamp Vite `?t=1700000000000`) tidak dihitung.
-func hasTokenParam(rawQuery string) bool {
-	for _, kv := range strings.Split(rawQuery, "&") {
-		if k, v, _ := strings.Cut(kv, "="); k == "t" && isTokenShape(v) {
-			return true
-		}
-	}
-	return false
-}
-
 func isTokenShape(v string) bool {
 	if len(v) != tokenLen {
 		return false
@@ -145,16 +145,22 @@ func isTokenShape(v string) bool {
 	return true
 }
 
-// splitToken mengambil nilai `t` pertama dari query mentah dan mengembalikan
-// sisa query tanpa semua parameter `t`, urutan dan penulisan aslinya terjaga.
-func splitToken(rawQuery string) (tok, rest string) {
+// isGateToken: v berbentuk token DAN hash-nya ada di tabel links (apa pun statusnya). Parameter `t` lain
+// (timestamp Vite, atau parameter app berpanjang 43 karakter) milik app dev dan diteruskan apa adanya.
+func (h *devHost) isGateToken(ctx context.Context, v string) bool {
+	return isTokenShape(v) && h.svc.KnownToken(ctx, v)
+}
+
+// splitToken memilih parameter `t` pertama yang lolos isGate dan mengembalikan sisa query tanpa SEMUA
+// parameter `t`, urutan dan penulisan aslinya terjaga. tok kosong bila tidak ada token Gate.
+func splitToken(rawQuery string, isGate func(string) bool) (tok, rest string) {
 	var keep []string
 	for _, kv := range strings.Split(rawQuery, "&") {
 		if kv == "" {
 			continue
 		}
 		if k, v, _ := strings.Cut(kv, "="); k == "t" {
-			if tok == "" {
+			if tok == "" && isGate(v) {
 				tok = v
 			}
 			continue
@@ -162,6 +168,21 @@ func splitToken(rawQuery string) (tok, rest string) {
 		keep = append(keep, kv)
 	}
 	return tok, strings.Join(keep, "&")
+}
+
+// dupAccessCookie: header Cookie mentah memuat lebih dari satu cookie bernama access cookie. Browser bisa
+// mengirim dua (mis. cookie dengan Domain induk ditanam situs saudara); r.Cookie hanya melihat yang pertama,
+// jadi kasus ini ditolak daripada menebak yang mana yang dimaksud.
+func (h *devHost) dupAccessCookie(r *http.Request) bool {
+	n := 0
+	for _, line := range r.Header.Values("Cookie") {
+		for _, part := range strings.Split(line, ";") {
+			if name, _, _ := strings.Cut(strings.TrimSpace(part), "="); name == h.cfg.AccessCookie {
+				n++
+			}
+		}
+	}
+	return n > 1
 }
 
 // redirectTarget membentuk target redirect yang selalu path relatif satu "/".

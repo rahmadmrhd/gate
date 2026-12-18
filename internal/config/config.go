@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"regexp"
@@ -49,14 +50,20 @@ func Load(path string) (Config, error) {
 	if err := dec.Decode(&c); err != nil {
 		return c, fmt.Errorf("config tidak valid: %w", err)
 	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF { // data sisa setelah objek JSON (mis. dua objek, sampah)
+		return c, errors.New("config tidak valid: ada data sisa setelah objek JSON")
+	}
 	if c.Domain == "" || c.PasswordHash == "" || c.TOTPSecret == "" {
 		return c, errors.New("config: domain, password_hash, dan totp_secret wajib diisi")
+	}
+	if !validHostname(c.Domain) {
+		return c, fmt.Errorf("config: domain %q bukan hostname (tanpa skema, slash, atau port)", c.Domain)
 	}
 	if !ownerauth.ValidHash(c.PasswordHash) {
 		return c, errors.New("config: password_hash bukan hash argon2id yang sah (buat dengan `gate hash-password`)")
 	}
 	if !ownerauth.ValidSecret(c.TOTPSecret) {
-		return c, errors.New("config: totp_secret bukan base32 yang sah")
+		return c, errors.New("config: totp_secret bukan base32 yang sah dan minimal 16 karakter (80 bit)")
 	}
 	if c.Listen == "" {
 		c.Listen = "127.0.0.1:8787"
@@ -67,6 +74,9 @@ func Load(path string) (Config, error) {
 	}
 	if c.GateHost == "" {
 		c.GateHost = "gate." + c.Domain
+	}
+	if !validHostname(c.GateHost) {
+		return c, fmt.Errorf("config: gate_host %q bukan hostname (tanpa skema, slash, atau port)", c.GateHost)
 	}
 	if c.DBPath == "" {
 		c.DBPath = "gate.db"
@@ -95,6 +105,11 @@ func Load(path string) (Config, error) {
 	if c.AccessCookie == "" {
 		c.AccessCookie = "gate_s"
 	}
+	for name, v := range map[string]string{"owner_cookie": c.OwnerCookie, "access_cookie": c.AccessCookie} {
+		if !validCookieName(v) {
+			return c, fmt.Errorf("config: %s %q bukan nama cookie yang sah (token RFC 6265)", name, v)
+		}
+	}
 	// blocklist config digabung dengan bawaan (tidak menggantinya) dan port gate sendiri; tanpa duplikat.
 	merged := make([]int, 0, len(defaultBlocklist)+len(c.Blocklist)+1)
 	seen := map[int]bool{}
@@ -107,6 +122,28 @@ func Load(path string) (Config, error) {
 	c.Blocklist = merged
 	c.hostRe = hostRegexp(c.Domain)
 	return c, nil
+}
+
+var hostnameRe = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
+
+// validHostname: hostname murni (label huruf/angka/tanda hubung dipisah titik), maks 253 karakter.
+// Menolak skema (`https://`), slash, port (`:443`), spasi, underscore, dan titik di akhir.
+func validHostname(h string) bool {
+	return h != "" && len(h) <= 253 && hostnameRe.MatchString(h)
+}
+
+// validCookieName: token RFC 6265 (huruf, angka, dan !#$%&'*+-.^_`|~); tidak boleh kosong.
+func validCookieName(n string) bool {
+	if n == "" {
+		return false
+	}
+	for i := 0; i < len(n); i++ {
+		c := n[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || strings.IndexByte("!#$%&'*+-.^_`|~", c) >= 0) {
+			return false
+		}
+	}
+	return true
 }
 
 // loopbackPort memastikan listen persis 127.0.0.1:<port> (gate hanya boleh di loopback; nginx yang menghadap publik).

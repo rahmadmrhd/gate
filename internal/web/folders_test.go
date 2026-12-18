@@ -27,7 +27,8 @@ type fakeRunner struct {
 	mu      sync.Mutex
 	calls   []runCall
 	status  map[string]runner.Status
-	ports   map[string]int // port tetap tersimpan (PortOf)
+	ports   map[string]int // port tetap tersimpan (PortsOf)
+	listen  map[string]int // port listen terakhir tersimpan (PortsOf)
 	err     error
 	statusN int // jumlah panggilan Status
 	allN    int // jumlah panggilan StatusAll
@@ -37,7 +38,7 @@ type fakeRunner struct {
 }
 
 func newFakeRunner() *fakeRunner {
-	return &fakeRunner{status: map[string]runner.Status{}, ports: map[string]int{}, live: make(chan string, 8)}
+	return &fakeRunner{status: map[string]runner.Status{}, ports: map[string]int{}, listen: map[string]int{}, live: make(chan string, 8)}
 }
 
 func (f *fakeRunner) rec(op, project, dir string, argv []string, shell, commandID string) error {
@@ -75,11 +76,17 @@ func (f *fakeRunner) StatusAll(context.Context) map[string]runner.Status {
 	}
 	return out
 }
-func (f *fakeRunner) PortOf(_ context.Context, p string) (int, bool) {
+func (f *fakeRunner) PortsOf(_ context.Context, p string) []int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	port, ok := f.ports[p]
-	return port, ok
+	var out []int
+	if port, ok := f.ports[p]; ok {
+		out = append(out, port)
+	}
+	if port, ok := f.listen[p]; ok && (len(out) == 0 || out[0] != port) {
+		out = append(out, port)
+	}
+	return out
 }
 func (f *fakeRunner) Subscribe(string) ([]string, <-chan string, func()) {
 	f.mu.Lock()
@@ -829,5 +836,51 @@ func TestLogStreamLimit16(t *testing.T) {
 	}
 	for _, d := range dones[1:] {
 		<-d
+	}
+}
+
+// Butir 1: stopped/exited -> ports memuat port tetap DAN port listen terakhir; port tampilan = port tetap.
+func TestFolderJSONPortsIncludeLastListenWhenStopped(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	e.mkProject(t, "mati")
+	e.mkProject(t, "jalan")
+	e.mkProject(t, "baru")
+	e.run.ports["mati"], e.run.listen["mati"] = 3002, 3010
+	e.run.status["jalan"] = runner.Status{Project: "jalan", State: runner.StateRunning, Port: 3020}
+	e.run.ports["jalan"], e.run.listen["jalan"] = 3002, 3010 // diabaikan saat running: hanya port yang sedang listen
+	w := e.json("GET", "/api/folders", "", c)
+	var got []struct {
+		Name  string `json:"name"`
+		Port  int    `json:"port"`
+		Ports []int  `json:"ports"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	m := map[string][]int{}
+	port := map[string]int{}
+	for _, f := range got {
+		m[f.Name], port[f.Name] = f.Ports, f.Port
+	}
+	if len(m["mati"]) != 2 || m["mati"][0] != 3002 || m["mati"][1] != 3010 || port["mati"] != 3002 {
+		t.Fatalf("mati: ports=%v port=%d (%s)", m["mati"], port["mati"], w.Body)
+	}
+	if len(m["jalan"]) != 1 || m["jalan"][0] != 3020 {
+		t.Fatalf("jalan: %v", m["jalan"])
+	}
+	if m["baru"] == nil || len(m["baru"]) != 0 {
+		t.Fatalf("baru harus [] (bukan null): %s", w.Body)
+	}
+}
+
+func TestRunnerClosedIs503(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	e.mkProject(t, "app")
+	e.run.err = runner.ErrClosed
+	w := e.json("POST", "/api/folders/app/start", `{"commandId":"npm:dev"}`, c)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 }

@@ -178,9 +178,21 @@ func clientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
-// owner membungkus handler: wajib cookie pemilik valid (401), lalu JSON untuk POST/DELETE (415).
+// crossSite: browser menandai request datang dari situs lain (Sec-Fetch-Site selain same-origin/none).
+// Klien tanpa header (curl, browser lama) tidak terkena.
+func crossSite(r *http.Request) bool {
+	v := r.Header.Values("Sec-Fetch-Site")
+	return len(v) > 0 && v[0] != "same-origin" && v[0] != "none"
+}
+
+// owner membungkus handler: tolak request lintas situs (403), wajib cookie pemilik valid (401), lalu JSON
+// untuk POST/DELETE (415).
 func (g *gate) owner(next func(http.ResponseWriter, *http.Request, string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if crossSite(r) {
+			writeErr(w, http.StatusForbidden, "permintaan lintas situs ditolak")
+			return
+		}
 		c, err := r.Cookie(g.cfg.OwnerCookie)
 		if err != nil || !g.auth.Valid(c.Value) {
 			writeErr(w, http.StatusUnauthorized, "belum login")

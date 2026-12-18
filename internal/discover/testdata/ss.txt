@@ -1,0 +1,9 @@
+LISTEN 0      511          0.0.0.0:5173  0.0.0.0:*    users:(("vite",pid=2201,fd=23))
+LISTEN 0      511        127.0.0.1:3000  0.0.0.0:*    users:(("node",pid=1234,fd=20))
+LISTEN 0      511            [::1]:3000     [::]:*    users:(("node",pid=1234,fd=21))
+LISTEN 0      511            [::1]:4321     [::]:*    users:(("astro",pid=3302,fd=19))
+LISTEN 0      128                *:22          *:*
+LISTEN 0      128          0.0.0.0:22    0.0.0.0:*
+LISTEN 0      58         127.0.0.1:5432  0.0.0.0:*    users:(("postgres",pid=900,fd=6))
+LISTEN 0      4096   127.0.0.53%lo:53    0.0.0.0:*
+LISTEN 0      511        127.0.0.1:8080  0.0.0.0:*    users:(("a",pid=11,fd=3),("b",pid=12,fd=3))

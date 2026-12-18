@@ -3,16 +3,27 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/rand"
 	"encoding/base32"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
+	"devgate/internal/config"
+	"devgate/internal/discover"
+	"devgate/internal/links"
 	"devgate/internal/ownerauth"
+	"devgate/internal/store"
+	"devgate/internal/web"
 )
 
 func main() {
@@ -34,7 +45,11 @@ func main() {
 		}
 		return
 	case "serve":
-		fmt.Fprintf(os.Stderr, "gate %s: belum diimplementasi\n", os.Args[1])
+		if err := serve(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, "gate serve:", err)
+			os.Exit(1)
+		}
+		return
 	default:
 		fmt.Fprintf(os.Stderr, "subcommand tidak dikenal: %s\n", os.Args[1])
 	}
@@ -83,4 +98,50 @@ func totpSetup(out io.Writer) error {
 	fmt.Fprintf(out, "secret: %s\n", secret)
 	fmt.Fprintf(out, "uri: otpauth://totp/Gate?secret=%s&issuer=Gate\n", secret)
 	return nil
+}
+
+// serve merangkai config, store, link, dan auth, lalu melayani satu http.Server
+// yang memilih handler berdasarkan X-Forwarded-Host.
+func serve(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path file config JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *cfgPath == "" {
+		return errors.New("flag -config wajib diisi")
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+
+	svc := links.New(st, discover.Lookup, cfg.PortAllowed, time.Now)
+	auth := ownerauth.New(cfg.PasswordHash, cfg.TOTPSecret, time.Now)
+	handler := web.Dispatch(cfg, web.Gate(cfg, auth, svc, discover.Scan), web.DevHost(cfg, svc))
+
+	srv := &http.Server{
+		Addr:              cfg.Listen,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	errc := make(chan error, 1)
+	go func() { errc <- srv.ListenAndServe() }()
+	fmt.Fprintln(os.Stderr, "gate: mendengarkan di", cfg.Listen)
+
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+	}
+	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	return srv.Shutdown(shutCtx)
 }

@@ -1,0 +1,467 @@
+package web
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"devgate/internal/config"
+	"devgate/internal/discover"
+	"devgate/internal/links"
+	"devgate/internal/ownerauth"
+	"devgate/internal/store"
+)
+
+// Secret uji RFC 6238 (sama dengan tes ownerauth).
+const gateSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+
+type gateEnv struct {
+	h      http.Handler
+	svc    *links.Service
+	auth   *ownerauth.Auth
+	clock  time.Time
+	mu     sync.Mutex
+	scan   []discover.Listener
+	probes map[int]string
+}
+
+func newGate(t *testing.T) *gateEnv {
+	t.Helper()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	hash, err := ownerauth.HashPassword("rahasia")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &gateEnv{
+		clock:  time.Unix(1_700_000_000, 0),
+		probes: map[int]string{3000: "/home/dev/app-a", 4000: "/home/dev/app-b", 5432: "/home/dev/db"},
+		scan: []discover.Listener{
+			{Port: 5173, Addr: "0.0.0.0", Project: "/home/dev/vite", Cmd: "node"},
+			{Port: 4321, Addr: "::1", Project: "/home/dev/astro", Cmd: "node"},
+			{Port: 3000, Addr: "127.0.0.1", Project: "/home/dev/app-<b>a", Cmd: "next dev"},
+			{Port: 5432, Addr: "127.0.0.1", Project: "/home/dev/db", Cmd: "postgres"},
+		},
+	}
+	now := func() time.Time { return e.clock }
+	cfg := config.Config{Domain: "example.com", GateHost: "gate.example.com", OwnerCookie: "gate_owner", AccessCookie: "gate_s", PortMin: 3000, PortMax: 9999, Blocklist: []int{5432}}
+	probe := func(_ context.Context, port int) (string, bool) {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		p, ok := e.probes[port]
+		return p, ok
+	}
+	e.svc = links.New(st, probe, cfg.PortAllowed, now)
+	e.auth = ownerauth.New(hash, gateSecret, now)
+	scan := func(context.Context) ([]discover.Listener, error) { return e.scan, nil }
+	e.h = Gate(cfg, e.auth, e.svc, scan)
+	return e
+}
+
+// req mengirim request JSON; cookie opsional.
+func (e *gateEnv) req(method, path, body, ctype string, cookie *http.Cookie) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	if ctype != "" {
+		r.Header.Set("Content-Type", ctype)
+	}
+	if cookie != nil {
+		r.AddCookie(cookie)
+	}
+	w := httptest.NewRecorder()
+	e.h.ServeHTTP(w, r)
+	return w
+}
+
+func (e *gateEnv) json(method, path, body string, cookie *http.Cookie) *httptest.ResponseRecorder {
+	return e.req(method, path, body, "application/json", cookie)
+}
+
+// login masuk dengan password dan TOTP benar, mengembalikan cookie pemilik.
+func (e *gateEnv) login(t *testing.T) *http.Cookie {
+	t.Helper()
+	body := `{"password":"rahasia","totp":"` + ownerauth.TOTPCode(gateSecret, e.clock) + `"}`
+	w := e.json("POST", "/api/login", body, nil)
+	if w.Code != 200 {
+		t.Fatalf("login %d: %s", w.Code, w.Body)
+	}
+	for _, c := range w.Result().Cookies() {
+		if c.Name == "gate_owner" {
+			return &http.Cookie{Name: c.Name, Value: c.Value}
+		}
+	}
+	t.Fatal("cookie pemilik tidak diset")
+	return nil
+}
+
+func TestProjectsRequiresLogin(t *testing.T) {
+	e := newGate(t)
+	if w := e.json("GET", "/api/projects", "", nil); w.Code != 401 {
+		t.Fatalf("tanpa cookie: %d", w.Code)
+	}
+	if w := e.json("GET", "/api/projects", "", &http.Cookie{Name: "gate_owner", Value: "palsu"}); w.Code != 401 {
+		t.Fatalf("cookie palsu: %d", w.Code)
+	}
+	for _, p := range []string{"/api/links"} {
+		if w := e.json("GET", p, "", nil); w.Code != 401 {
+			t.Fatalf("%s: %d", p, w.Code)
+		}
+	}
+	if w := e.json("POST", "/api/open", `{"port":3000}`, nil); w.Code != 401 {
+		t.Fatalf("open: %d", w.Code)
+	}
+}
+
+func TestProjectsListsOnlyEligible(t *testing.T) {
+	e := newGate(t)
+	w := e.json("GET", "/api/projects", "", e.login(t))
+	if w.Code != 200 {
+		t.Fatalf("status %d", w.Code)
+	}
+	var got []struct {
+		Port int    `json:"port"`
+		Name string `json:"name"`
+		Cmd  string `json:"cmd"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 || got[0].Port != 3000 || got[0].Name != "app-<b>a" || got[0].Cmd != "next dev" {
+		t.Fatalf("hasil salah: %+v", got)
+	}
+}
+
+func TestOpenReturnsExchangeURL(t *testing.T) {
+	e := newGate(t)
+	w := e.json("POST", "/api/open", `{"port":3000}`, e.login(t))
+	if w.Code != 200 {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	var out struct{ URL string }
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(out.URL)
+	if err != nil || u.Scheme != "https" || u.Host != "3000-dev.example.com" || u.Path != "/" || u.Query().Get("t") == "" {
+		t.Fatalf("url salah: %q", out.URL)
+	}
+	// token benar-benar bisa ditukar
+	if _, _, err := e.svc.Exchange(context.Background(), 3000, u.Query().Get("t")); err != nil {
+		t.Fatalf("exchange: %v", err)
+	}
+}
+
+func TestShareRejectsBlockedPort(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	for _, port := range []int{5432, 22, 99999, 3001} { // blocklist, di luar rentang, port mati
+		w := e.json("POST", "/api/links", `{"port":`+strconv.Itoa(port)+`,"label":"x"}`, c)
+		if w.Code != 400 || !strings.Contains(w.Body.String(), "port tidak tersedia") {
+			t.Fatalf("port %d: %d %s", port, w.Code, w.Body)
+		}
+		if strings.Contains(w.Body.String(), "t=") {
+			t.Fatalf("port %d: respons memuat token", port)
+		}
+	}
+	if w := e.json("POST", "/api/open", `{"port":5432}`, c); w.Code != 400 {
+		t.Fatalf("open port terblokir: %d", w.Code)
+	}
+}
+
+func TestShareCreatesAndLists(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	w := e.json("POST", "/api/links", `{"port":3000,"label":"teman"}`, c)
+	if w.Code != 200 {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	var out struct {
+		URL  string
+		Link struct {
+			ID        int64
+			Port      int
+			Project   string
+			Label     string
+			ExpiresAt string
+		}
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(out.URL, "https://3000-dev.example.com/?t=") || out.Link.ID == 0 || out.Link.Port != 3000 || out.Link.Label != "teman" || out.Link.Project != "app-a" {
+		t.Fatalf("respons salah: %+v", out)
+	}
+	if _, err := time.Parse(time.RFC3339, out.Link.ExpiresAt); err != nil {
+		t.Fatal(err)
+	}
+	tok := strings.TrimPrefix(out.URL, "https://3000-dev.example.com/?t=")
+	lw := e.json("GET", "/api/links", "", c)
+	if lw.Code != 200 || strings.Contains(lw.Body.String(), tok) || !strings.Contains(lw.Body.String(), `"teman"`) {
+		t.Fatalf("daftar salah: %d %s", lw.Code, lw.Body)
+	}
+}
+
+func TestShareRejectsLongLabelAndUnknownField(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	long := strings.Repeat("a", 101)
+	if w := e.json("POST", "/api/links", `{"port":3000,"label":"`+long+`"}`, c); w.Code != 400 {
+		t.Fatalf("label panjang: %d", w.Code)
+	}
+	if w := e.json("POST", "/api/links", `{"port":3000,"label":"`+strings.Repeat("a", 100)+`"}`, c); w.Code != 200 {
+		t.Fatalf("label 100: %d", w.Code)
+	}
+	if w := e.json("POST", "/api/links", `{"port":3000,"extra":1}`, c); w.Code != 400 {
+		t.Fatalf("field asing: %d", w.Code)
+	}
+	huge := `{"port":3000,"label":"` + strings.Repeat("a", 70<<10) + `"}`
+	if w := e.json("POST", "/api/links", huge, c); w.Code != 400 {
+		t.Fatalf("body besar: %d", w.Code)
+	}
+}
+
+func TestMutationRejectsNonJSON(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	cases := []struct{ method, path string }{
+		{"POST", "/api/open"}, {"POST", "/api/links"}, {"DELETE", "/api/links/1"},
+		{"POST", "/api/ports/3000/revoke-all"}, {"POST", "/api/logout"},
+	}
+	for _, tc := range cases {
+		for _, ct := range []string{"", "text/plain", "application/x-www-form-urlencoded", "multipart/form-data"} {
+			if w := e.req(tc.method, tc.path, `{"port":3000}`, ct, c); w.Code != 415 {
+				t.Errorf("%s %s [%q]: %d", tc.method, tc.path, ct, w.Code)
+			}
+		}
+	}
+	if w := e.req("POST", "/api/login", `{"password":"x","totp":"1"}`, "text/plain", nil); w.Code != 415 {
+		t.Errorf("login text/plain: %d", w.Code)
+	}
+	// charset boleh
+	if w := e.req("POST", "/api/open", `{"port":3000}`, "application/json; charset=utf-8", c); w.Code != 200 {
+		t.Errorf("json+charset: %d", w.Code)
+	}
+}
+
+func TestRevokeEndpointStopsAccess(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	ctx := context.Background()
+	share := func() (int64, string) {
+		w := e.json("POST", "/api/links", `{"port":3000,"label":"a"}`, c)
+		var out struct {
+			URL  string
+			Link struct{ ID int64 }
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != 200 {
+			t.Fatalf("share: %d %s", w.Code, w.Body)
+		}
+		u, _ := url.Parse(out.URL)
+		sid, _, err := e.svc.Exchange(ctx, 3000, u.Query().Get("t"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out.Link.ID, sid
+	}
+
+	id, sid := share()
+	if err := e.svc.Authorize(ctx, 3000, sid); err != nil {
+		t.Fatal(err)
+	}
+	if w := e.json("DELETE", "/api/links/"+strconv.FormatInt(id, 10), "", c); w.Code != 200 {
+		t.Fatalf("delete: %d", w.Code)
+	}
+	if err := e.svc.Authorize(ctx, 3000, sid); err == nil {
+		t.Fatal("sesi masih lolos setelah link dicabut")
+	}
+	if w := e.json("DELETE", "/api/links/abc", "", c); w.Code != 400 {
+		t.Fatalf("id salah: %d", w.Code)
+	}
+
+	_, sid2 := share()
+	if w := e.json("POST", "/api/ports/3000/revoke-all", "{}", c); w.Code != 200 {
+		t.Fatalf("revoke-all: %d", w.Code)
+	}
+	if err := e.svc.Authorize(ctx, 3000, sid2); err == nil {
+		t.Fatal("sesi masih lolos setelah revoke-all")
+	}
+	if w := e.json("GET", "/api/links", "", c); strings.TrimSpace(w.Body.String()) != "[]" {
+		t.Fatalf("daftar harus kosong: %s", w.Body)
+	}
+	if w := e.json("POST", "/api/ports/0/revoke-all", "{}", c); w.Code != 400 {
+		t.Fatalf("port 0: %d", w.Code)
+	}
+}
+
+func TestLoginRequiresBothFactorsAndSetsCookie(t *testing.T) {
+	e := newGate(t)
+	code := ownerauth.TOTPCode(gateSecret, e.clock)
+	bad := []string{
+		`{"password":"rahasia","totp":"000000"}`, // kode salah
+		`{"password":"salah","totp":"` + code + `"}`,
+		`{"password":"rahasia"}`,
+		`{"totp":"` + code + `"}`,
+	}
+	var msgs []string
+	for _, b := range bad {
+		w := e.json("POST", "/api/login", b, nil)
+		if w.Code != 401 || len(w.Result().Cookies()) != 0 {
+			t.Fatalf("%s: %d cookies=%v", b, w.Code, w.Result().Cookies())
+		}
+		msgs = append(msgs, w.Body.String())
+	}
+	for _, m := range msgs[1:] {
+		if m != msgs[0] {
+			t.Fatalf("pesan galat berbeda: %q vs %q", m, msgs[0])
+		}
+	}
+
+	w := e.json("POST", "/api/login", `{"password":"rahasia","totp":"`+code+`"}`, nil)
+	if w.Code != 200 {
+		t.Fatalf("login benar: %d %s", w.Code, w.Body)
+	}
+	cs := w.Result().Cookies()
+	if len(cs) != 1 {
+		t.Fatalf("cookie: %v", cs)
+	}
+	c := cs[0]
+	if c.Name != "gate_owner" || c.Value == "" || !c.HttpOnly || !c.Secure || c.SameSite != http.SameSiteLaxMode || c.Domain != "" || c.Path != "/" {
+		t.Fatalf("atribut cookie salah: %+v", c)
+	}
+	if d := time.Until(c.Expires); d < 23*time.Hour || d > 25*time.Hour {
+		t.Fatalf("expires %v dari sekarang", d)
+	}
+	if w := e.json("GET", "/api/projects", "", &http.Cookie{Name: c.Name, Value: c.Value}); w.Code != 200 {
+		t.Fatalf("cookie hasil login tidak valid: %d", w.Code)
+	}
+
+	// logout mematikan sesi
+	cookie := &http.Cookie{Name: c.Name, Value: c.Value}
+	if w := e.json("POST", "/api/logout", "{}", cookie); w.Code != 200 {
+		t.Fatalf("logout: %d", w.Code)
+	}
+	if w := e.json("GET", "/api/projects", "", cookie); w.Code != 401 {
+		t.Fatalf("setelah logout: %d", w.Code)
+	}
+}
+
+func TestLoginRateLimited429(t *testing.T) {
+	e := newGate(t)
+	code := ownerauth.TOTPCode(gateSecret, e.clock)
+	for i := 0; i < 5; i++ {
+		r := httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"password":"salah","totp":"000000"}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Real-IP", "9.9.9.9")
+		w := httptest.NewRecorder()
+		e.h.ServeHTTP(w, r)
+		if w.Code != 401 {
+			t.Fatalf("percobaan %d: %d", i, w.Code)
+		}
+	}
+	login := func(ip string) int {
+		r := httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"password":"rahasia","totp":"`+code+`"}`))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("X-Real-IP", ip)
+		w := httptest.NewRecorder()
+		e.h.ServeHTTP(w, r)
+		return w.Code
+	}
+	if got := login("9.9.9.9"); got != 429 {
+		t.Fatalf("IP terkunci: %d", got)
+	}
+	if got := login("8.8.8.8"); got != 200 { // IP lain tidak terkena
+		t.Fatalf("IP lain: %d", got)
+	}
+}
+
+func TestClientIP(t *testing.T) {
+	r := httptest.NewRequest("GET", "/", nil)
+	r.RemoteAddr = "10.0.0.5:4444"
+	if got := clientIP(r); got != "10.0.0.5" {
+		t.Fatalf("RemoteAddr: %q", got)
+	}
+	r.Header.Set("X-Real-IP", "1.2.3.4")
+	if got := clientIP(r); got != "1.2.3.4" {
+		t.Fatalf("X-Real-IP: %q", got)
+	}
+	r.Header.Set("X-Real-IP", "bukan-ip")
+	if got := clientIP(r); got != "10.0.0.5" {
+		t.Fatalf("X-Real-IP tak valid: %q", got)
+	}
+}
+
+func TestUIHeaders(t *testing.T) {
+	e := newGate(t)
+	for _, p := range []string{"/", "/app.js", "/style.css"} {
+		w := e.req("GET", p, "", "", nil)
+		if w.Code != 200 || w.Body.Len() == 0 {
+			t.Fatalf("%s: %d", p, w.Code)
+		}
+		h := w.Header()
+		if h.Get("Content-Security-Policy") != "default-src 'self'; frame-ancestors 'none'" ||
+			h.Get("X-Content-Type-Options") != "nosniff" ||
+			h.Get("Referrer-Policy") != "no-referrer" ||
+			h.Get("Cache-Control") != "no-store" {
+			t.Errorf("%s: header salah: %v", p, h)
+		}
+	}
+	if w := e.req("GET", "/", "", "", nil); !strings.HasPrefix(w.Header().Get("Content-Type"), "text/html") {
+		t.Errorf("content-type: %q", w.Header().Get("Content-Type"))
+	}
+	if w := e.req("GET", "/rahasia", "", "", nil); w.Code != 404 {
+		t.Errorf("path asing: %d", w.Code)
+	}
+}
+
+func TestUINoInnerHTML(t *testing.T) {
+	b, err := uiFS.ReadFile("ui/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"} {
+		if strings.Contains(string(b), bad) {
+			t.Errorf("app.js memakai %s", bad)
+		}
+	}
+}
+
+func TestDispatchByForwardedHost(t *testing.T) {
+	cfg := config.Config{Domain: "example.com", GateHost: "gate.example.com"}
+	tag := func(s string) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(s)) })
+	}
+	h := Dispatch(cfg, tag("gate"), tag("dev"))
+	cases := map[string]string{
+		"gate.example.com":      "gate",
+		"GATE.example.com":      "gate",
+		"3000-dev.example.com":  "dev",
+		"evil.example.com":      "",
+		"gate.example.com.evil": "",
+		"3000-dev.evil.com":     "",
+		"":                      "",
+	}
+	for host, want := range cases {
+		r := httptest.NewRequest("GET", "/", nil)
+		if host != "" {
+			r.Header.Set("X-Forwarded-Host", host)
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if want == "" {
+			if w.Code != 404 {
+				t.Errorf("host %q: %d", host, w.Code)
+			}
+		} else if w.Code != 200 || w.Body.String() != want {
+			t.Errorf("host %q: %d %q", host, w.Code, w.Body)
+		}
+	}
+}

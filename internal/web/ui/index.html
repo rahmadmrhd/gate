@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gate</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main>
+  <h1>Gate</h1>
+
+  <section id="login" hidden>
+    <form id="login-form" autocomplete="off">
+      <label>Password <input id="password" type="password" required autocomplete="current-password"></label>
+      <label>Kode TOTP <input id="totp" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" required autocomplete="one-time-code"></label>
+      <button type="submit">Masuk</button>
+    </form>
+  </section>
+
+  <section id="app" hidden>
+    <div class="bar"><h2>Project</h2><button id="logout" type="button">Keluar</button></div>
+    <ul id="projects"></ul>
+    <h2>Link aktif</h2>
+    <ul id="links"></ul>
+  </section>
+
+  <p id="msg" role="status"></p>
+</main>
+
+<dialog id="share-dialog">
+  <h3 id="share-title"></h3>
+  <p class="warn">Penerima link mendapat akses penuh ke app dev ini, termasuk panel admin/debug. Link berlaku 24 jam.</p>
+  <label>Label (opsional) <input id="share-label" maxlength="100"></label>
+  <div id="share-result" hidden>
+    <input id="share-url" readonly>
+    <button id="share-copy" type="button">Salin</button>
+    <p class="hint">URL ini hanya tampil sekali.</p>
+  </div>
+  <div class="row">
+    <button id="share-create" type="button">Buat link</button>
+    <button id="share-close" type="button">Tutup</button>
+  </div>
+</dialog>
+<script src="/app.js"></script>
+</body>
+</html>

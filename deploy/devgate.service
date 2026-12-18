@@ -1,0 +1,41 @@
+[Unit]
+Description=Dev Gate auth service dan manajer project dev
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Ganti `dev` dengan user yang sama dengan pemilik folder project dev
+# supaya gate bisa membaca /proc/<pid>/cwd dan menjalankan server project.
+User=dev
+Group=dev
+
+# Membuat /var/lib/devgate milik User=dev (izin 0700) untuk menyimpan gate.db.
+StateDirectory=devgate
+StateDirectoryMode=0700
+
+# Tambahkan direktori toolchain (mis. ~/.local/go/bin, ~/.nvm/..., ~/.cargo/bin, ~/.bun/bin)
+# di sini atau lewat `sudo systemctl edit devgate` jika perintah project membutuhkannya.
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+ExecStart=/usr/local/bin/gate serve -config /etc/devgate/config.json
+Restart=on-failure
+RestartSec=3
+
+# Pastikan seluruh proses anak yang dijalankan gate ikut mati saat service berhenti/restart.
+KillMode=control-group
+TimeoutStopSec=15
+
+# Hardening ringan yang aman untuk menjalankan proses dev.
+# Sengaja TIDAK memakai ProtectHome, PrivateTmp, atau ProtectSystem=strict
+# karena folder project berada di direktori home dan toolchain dev sering memakai /tmp.
+NoNewPrivileges=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,16 @@
+{
+  "listen": "127.0.0.1:8787",
+  "domain": "domainmu.com",
+  "gate_host": "gate.domainmu.com",
+  "db_path": "/var/lib/devgate/gate.db",
+  "password_hash": "GANTI_DENGAN_KELUARAN_gate_hash-password",
+  "totp_secret": "GANTI_DENGAN_SECRET_BASE32_DARI_gate_totp-setup",
+  "port_min": 3000,
+  "port_max": 9999,
+  "blocklist": [22, 25, 80, 443, 3306, 5432, 6379, 11211, 27017, 9200],
+  "owner_cookie": "gate_owner",
+  "access_cookie": "gate_s",
+  "projects_root": "/home/dev/projects",
+  "max_running": 8,
+  "exclude_dirs": [".wt"]
+}

@@ -1,0 +1,167 @@
+# Contoh konfigurasi nginx untuk Dev Gate.
+# Salin ke /etc/nginx/sites-available/devgate, ganti semua "domainmu.com"
+# dengan domain asli, sesuaikan path sertifikat Origin CA Cloudflare, lalu
+# buat symlink ke /etc/nginx/sites-enabled/devgate dan uji dengan `sudo nginx -t`.
+#
+# File ini di-include di dalam blok `http { ... }` (bawaan /etc/nginx/nginx.conf).
+
+# Format log khusus host dev: memakai $uri (tanpa query string $args/$request_uri
+# dan tanpa $http_referer) supaya token `?t=` tidak pernah tercatat di log nginx.
+log_format devgate_no_query '$remote_addr - [$time_local] '
+                            '"$request_method $uri $server_protocol" $status $body_bytes_sent '
+                            'host=$host "$http_user_agent"';
+
+# Pemetaan header Connection untuk mendukung HTTP biasa sekaligus upgrade WebSocket (HMR, dll.).
+map $http_upgrade $devgate_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+# IP klien untuk rate limit login di auth service.
+# Header CF-Connecting-IP HANYA dipercaya bila request datang dari IP Cloudflare
+# (modul realip). Tanpa ini, siapa pun yang menjangkau origin langsung (mis. lewat
+# port forwarding NAT) bisa memalsukan header itu dan menghindari batas percobaan login.
+# Daftar rentang IP Cloudflare: https://www.cloudflare.com/ips/ (periksa dan perbarui berkala).
+set_real_ip_from 173.245.48.0/20;
+set_real_ip_from 103.21.244.0/22;
+set_real_ip_from 103.22.200.0/22;
+set_real_ip_from 103.31.4.0/22;
+set_real_ip_from 141.101.64.0/18;
+set_real_ip_from 108.162.192.0/18;
+set_real_ip_from 190.93.240.0/20;
+set_real_ip_from 188.114.96.0/20;
+set_real_ip_from 197.234.240.0/22;
+set_real_ip_from 198.41.128.0/17;
+set_real_ip_from 162.158.0.0/15;
+set_real_ip_from 104.16.0.0/13;
+set_real_ip_from 104.24.0.0/14;
+set_real_ip_from 172.64.0.0/13;
+set_real_ip_from 131.0.72.0/22;
+set_real_ip_from 2400:cb00::/32;
+set_real_ip_from 2606:4700::/32;
+set_real_ip_from 2803:f800::/32;
+set_real_ip_from 2405:b500::/32;
+set_real_ip_from 2405:8100::/32;
+set_real_ip_from 2a06:98c0::/29;
+set_real_ip_from 2c0f:f248::/32;
+real_ip_header CF-Connecting-IP;
+
+# Redirect HTTP (80) ke HTTPS untuk gate dan host dev.
+# Tetap memakai devgate_no_query supaya request HTTP dengan `?t=` tidak mencatat token di log.
+server {
+    listen 80;
+    server_name gate.domainmu.com "~^[1-9][0-9]{0,4}-dev\.domainmu\.com$";
+
+    access_log /var/log/nginx/devgate-dev.access.log devgate_no_query;
+
+    return 301 https://$host$request_uri;
+}
+
+# 1. Blok UI & API Gate: gate.domainmu.com -> auth service (127.0.0.1:8787)
+server {
+    # Pada nginx < 1.25.1, gabungkan menjadi `listen 443 ssl http2;` dan hapus `http2 on;`.
+    listen 443 ssl;
+    http2 on;
+    server_name gate.domainmu.com;
+
+    ssl_certificate     /etc/ssl/cloudflare/domainmu.com.pem;
+    ssl_certificate_key /etc/ssl/cloudflare/domainmu.com.key;
+
+    access_log /var/log/nginx/devgate-gate.access.log;
+
+    # Stream log project lewat SSE (Server-Sent Events): buffering wajib dimatikan.
+    location ~ ^/api/folders/[^/]+/log$ {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 1h;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+}
+
+# 2. Blok host dev wildcard: PORT-dev.domainmu.com -> 127.0.0.1:$port
+# Port diambil HANYA dari nama host lewat regex server_name; nginx TIDAK pernah
+# memakai port dari header yang dikirim klien.
+server {
+    # Pada nginx < 1.25.1, gabungkan menjadi `listen 443 ssl http2;` dan hapus `http2 on;`.
+    listen 443 ssl;
+    http2 on;
+    server_name "~^(?<port>[1-9][0-9]{0,4})-dev\.domainmu\.com$";
+
+    ssl_certificate     /etc/ssl/cloudflare/domainmu.com.pem;
+    ssl_certificate_key /etc/ssl/cloudflare/domainmu.com.key;
+
+    # Wajib pakai log_format tanpa query agar token `?t=` tidak bocor ke log.
+    access_log /var/log/nginx/devgate-dev.access.log devgate_no_query;
+
+    # Subrequest internal untuk memeriksa cookie akses di auth service (204 lolos, 401 tolak).
+    location = /_auth {
+        internal;
+        proxy_pass http://127.0.0.1:8787/_auth;
+        proxy_method GET;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Cookie $http_cookie;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Original-URI $request_uri;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+
+    # Penukaran token `?t=` menjadi cookie akses (302 tanpa `?t=`, atau 401 polos).
+    # Named location tidak boleh memakai bagian URI pada `proxy_pass`, sehingga memakai
+    # `rewrite ^ /exchange? break;` (`?` di akhir mencegah query asli ditempel ulang,
+    # sementara `$request_uri` di header `X-Original-URI` tetap utuh dengan `?t=`).
+    location @exchange {
+        rewrite ^ /exchange? break;
+        proxy_pass http://127.0.0.1:8787;
+        proxy_method GET;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Cookie $http_cookie;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Original-URI $request_uri;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+
+    location / {
+        auth_request /_auth;
+
+        # Catatan penting:
+        # Karena `proxy_intercept_errors` dibiarkan `off` (bawaan nginx), `error_page 401`
+        # di bawah ini HANYA menangkap 401 dari `auth_request /_auth`, BUKAN 401 yang
+        # dikirim oleh upstream app dev di 127.0.0.1:$port. Jadi respons 401 milik app dev
+        # sendiri (mis. API login app) tetap diteruskan apa adanya ke browser.
+        error_page 401 = @exchange;
+
+        # Literal IP 127.0.0.1 tidak membutuhkan direktif `resolver`.
+        # `$port` hanya berasal dari capture regex server_name di atas.
+        proxy_pass http://127.0.0.1:$port;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $devgate_connection_upgrade;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Original-URI $request_uri;
+        proxy_set_header X-Real-IP $remote_addr;
+
+        # Timeout panjang supaya koneksi WebSocket / HMR yang idle tidak cepat putus.
+        proxy_read_timeout 1h;
+    }
+}

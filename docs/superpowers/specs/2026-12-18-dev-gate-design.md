@@ -1,6 +1,6 @@
 # Dev Gate: desain
 
-Tanggal: 2026-12-18. Status: menunggu persetujuan pemilik produk.
+Tanggal: 2026-12-18. Status: desain disetujui pemilik produk (2026-12-18); implementasi selesai, sedang di tahap review akhir.
 
 ## Maksud dan alasan
 
@@ -209,9 +209,26 @@ Tugasnya:
   Cloudflare, `real_ip_header CF-Connecting-IP`) dan meneruskan `X-Real-IP $remote_addr`. Header
   `CF-Connecting-IP` tidak pernah dipercaya langsung, supaya klien yang menjangkau origin tidak bisa
   memalsukan IP dan menghindari batas percobaan login.
+- **Putaran perbaikan setelah review (2026-12-18, keputusan saya):**
+  - Status project dihitung dari grup proses (bukan hanya proses induk); Stop/Restart tidak terpotong
+    context request; log punya batas baris dan byte.
+  - Port tetap tersimpan yang ternyata tidak sah (masuk blocklist/di luar rentang) diganti port baru
+    dan dicatat lewat `slog.Warn`; konflik port antar project ditandai `store.ErrPortTaken`.
+  - `Status.CommandID` dan `StatusAll` (satu kali scan `ss`) dipakai `/api/folders`; Restart tanpa
+    `commandId` memakai perintah terakhir (tetap divalidasi).
+  - Sesi kedaluwarsa dibersihkan berkala (`PurgeExpired`, tiap jam) dan satu link maksimal 20 sesi.
+  - Langkah TOTP terakhir disimpan lewat `StepStore` supaya anti-replay bertahan setelah restart.
+  - Argon2 dibatasi 2 slot paralel (timeout 2 detik) agar login tidak bisa menghabiskan memori;
+    kunci rate limit IPv6 memakai /64. Config ketat: `DisallowUnknownFields`, `listen` wajib
+    `127.0.0.1:<port>`, hash/secret divalidasi, blocklist pengguna digabung dengan bawaan.
+  - Host berakhiran `-dev.<domain>` yang port-nya tidak sah dijawab 401 seragam; `/_auth` menolak
+    parameter `t` berbentuk token (43 karakter) walau cookie valid; SSE log memeriksa sesi tiap baris
+    dan dibatasi 16 stream. Host `0-dev` tidak cocok regex nginx dan jatuh ke blok gate (404).
+  - nginx: `Cache-Control: no-store` + `Cloudflare-CDN-Cache-Control`, cookie `gate_s` dibuang sebelum
+    diteruskan ke app dev, `error_log` level `crit` di blok dev (token tidak bocor ke log), realip di
+    `deploy/cloudflare-realip.conf`. Cache Rule Bypass di Cloudflare wajib (lihat INSTALL).
+  - Batasan diketahui: websocket yang sudah terbuka tetap hidup setelah link dicabut.
 - **Uji nyata alur nginx + gate:** `scripts/e2e-nginx.sh` (tanpa TLS, tanpa websocket).
-
-### Keamanan (poin yang wajib dipenuhi)
 
 ### Keamanan (poin yang wajib dipenuhi)
 

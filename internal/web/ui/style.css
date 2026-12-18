@@ -3,7 +3,7 @@ main { max-width: 720px; margin: 2rem auto; padding: 0 1rem; }
 h1, h2, h3 { font-weight: 600; }
 ul { list-style: none; padding: 0; }
 li { display: flex; gap: .5rem; align-items: center; padding: .5rem; border-bottom: 1px solid #333; }
-li .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+li .grow { flex: 1 1 12rem; min-width: 8rem; overflow-wrap: anywhere; }
 li small { color: #999; display: block; }
 label { display: block; margin: .5rem 0; }
 input { padding: .4rem; background: #222; color: #eee; border: 1px solid #444; border-radius: 4px; }

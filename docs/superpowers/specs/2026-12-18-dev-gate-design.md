@@ -1,0 +1,217 @@
+# Dev Gate: desain
+
+Tanggal: 2026-12-18. Status: menunggu persetujuan pemilik produk.
+
+## Maksud dan alasan
+
+Pemilik mengembangkan website langsung di VPS (VPS NAT, port forwarding, DNS Cloudflare, nginx).
+Server dev hanya terdengar di localhost VPS, sehingga tidak bisa dibuka dari PC. Mendaftarkan DNS
+baru dan membuat site nginx baru untuk setiap project dinilai repot.
+
+Dev Gate adalah satu halaman web yang menampilkan daftar server yang sedang jalan di VPS. Pemilik
+mengklik satu entri untuk membukanya dari PC. Pemilik juga bisa membuat link yang dibagikan ke orang
+lain (klien, rekan), berlaku 24 jam dan bisa dicabut kapan saja.
+
+## Tujuan
+
+- Project baru langsung bisa dibuka tanpa menambah DNS atau site nginx.
+- Halaman daftar otomatis dari port yang sedang listen, dengan nama project.
+- Share link per project, berlaku 24 jam, bisa dicabut kapan saja (efek pada request berikutnya).
+- Websocket dan HMR (Vite, Next, dll.) berfungsi.
+- Gate membaca seluruh folder projects dan bisa menjalankan/menghentikan server project dari UI,
+  tanpa pemilik masuk terminal (ditambahkan 2026-12-18).
+
+## Bukan tujuan
+
+- Tidak ada akun pengguna atau izin per orang. Hanya satu pemilik.
+- Tidak mengelola proses di luar folder projects (hanya yang dijalankan gate yang bisa dihentikan
+  gate). Diubah 2026-12-18: sebelumnya gate sama sekali tidak menjalankan proses (lihat "Manajer
+  project").
+- Tidak mengelola HTTPS di dalam project (project cukup HTTP di localhost).
+- Tidak merekam isi traffic.
+
+## Anti-tujuan (dianggap gagal walau secara teknis jalan)
+
+- Database, panel admin, SSH, atau port sistem terbuka lewat proxy.
+- Token link bocor lewat URL yang tersimpan, `Referer`, atau log.
+- Link yang sudah dicabut masih bisa dipakai.
+- Browser (atau sesi pemilik yang bocor) bisa menjalankan perintah sembarang di VPS tanpa
+  password ulang.
+
+## Batasan
+
+- VPS NAT: hanya port yang diforward yang terjangkau dari luar. Gate memakai 80/443 lewat nginx
+  yang sudah ada.
+- DNS Cloudflare. Record DNS wildcard harus satu label penuh (`*.domainmu.com`); bentuk `*-dev`
+  tidak sah.
+- Satu pemilik, trafik kecil.
+
+## Pendekatan yang dipertimbangkan
+
+| | Pendekatan | Catatan |
+|---|---|---|
+| **A** | nginx wildcard + auth service kecil + SQLite | **Dipilih pemilik.** nginx menangani proxy dan websocket. |
+| B | Satu program jadi proxy penuh | Harus menulis sendiri websocket/streaming; rawan bug. |
+| C | Pindah ke Caddy + `forward_auth` | Mengganti nginx yang sudah ada tanpa manfaat baru. |
+| D | Cloudflare Tunnel + Access tanpa kode | Tidak ada daftar klik otomatis; share/cabut manual di dashboard. |
+
+## Desain (pendekatan A)
+
+### Alur
+
+```
+PC ──HTTPS──> Cloudflare ──> nginx (VPS)
+                              ├─ gate.domainmu.com        ──> auth service (UI gate + API)
+                              └─ PORT-dev.domainmu.com    ──auth_request──> auth service (cek cookie)
+                                                          ──proxy_pass──> 127.0.0.1:PORT
+```
+
+### Hostname dan DNS (keputusan pembangun-dapat-ubah, usulan saya)
+
+- Satu record Cloudflare: `*.domainmu.com` -> IP VPS (record eksplisit lain tetap menang).
+- Gate di `gate.domainmu.com`. Project di `PORT-dev.domainmu.com` (satu tingkat, supaya masuk
+  Universal SSL Cloudflare).
+- nginx: `server_name ~^(?<port>\d+)-dev\.domainmu\.com$;` lalu `proxy_pass http://127.0.0.1:$port;`
+  (literal IP, tidak butuh `resolver`). Sertifikat origin: Cloudflare Origin CA wildcard.
+- nginx tidak pernah memakai port dari header yang dikirim klien; port hanya dari nama host.
+
+### Auth service (satu program, hanya listen di 127.0.0.1)
+
+Bahasa: **Go**, satu binary, SQLite lewat driver pure-Go (keputusan saya, bukan dari pemilik).
+Tugasnya:
+
+1. **Halaman gate** (`gate.domainmu.com`): login pemilik, daftar project, tombol Buka, Bagikan,
+   daftar link aktif dengan tombol Cabut.
+2. **Login pemilik:** satu password (hash argon2id di file konfigurasi) **plus kode TOTP** (lihat
+   "Manajer project"), cookie sesi `HttpOnly`,
+   `Secure`, `SameSite=Lax`, host `gate.domainmu.com`. Batas percobaan login per IP. (keputusan saya)
+3. **Deteksi project:** baca socket TCP yang listen (`ss -ltnp` atau `/proc/net/tcp`), petakan ke
+   proses, nama project = nama folder kerja (`/proc/<pid>/cwd`). Hanya port dalam rentang yang
+   diizinkan (bawaan 3000-9999, bisa diatur), kecuali port gate sendiri dan daftar blokir.
+4. **Endpoint `auth_request`:** menerima request dari nginx (host asli lewat header yang dipasang
+   nginx), memeriksa cookie akses, mengembalikan 204 atau 401.
+5. **Penukaran token:** request ke `PORT-dev…/?t=<token>` yang valid -> pasang cookie akses
+   (host-only, tanpa atribut `Domain`) -> redirect ke URL tanpa `?t=`.
+
+### Model data (SQLite)
+
+- `links`: `id`, `port`, `project` (folder kerja proses saat link dibuat), `label`, `token_hash` (SHA-256 dari token acak 32 byte), `kind`
+  (`share` | `owner`), `created_at`, `expires_at` (= dibuat + 24 jam), `revoked_at`.
+- `sessions`: `id` (acak, hanya hash disimpan), `link_id`, `expires_at`.
+- Token adalah string acak, **bukan** HMAC, karena pencabutan butuh database.
+
+### Aturan akses
+
+- Cookie akses hanya berlaku untuk host yang menerbitkannya dan hanya bila `link.port` sama dengan
+  port di nama host.
+- Setiap request (termasuk upgrade websocket) diperiksa: sesi ada, belum kedaluwarsa, link belum
+  dicabut, dan folder kerja proses yang kini listen di port itu sama dengan `links.project`. Bila
+  berbeda (port dipakai project lain) atau proses tidak terbaca, akses ditolak dengan 401 polos. Mencabut link menandai `revoked_at`, dan sesi turunannya langsung tidak valid.
+- Klik "Buka" oleh pemilik membuat link `kind=owner` dengan token sekali pakai berumur 60 detik,
+  lalu membuka tab baru ke URL penukaran. Cookie akses yang dihasilkan berlaku 24 jam.
+- Link `share` bisa dibuka berkali-kali (beberapa perangkat) sampai `expires_at` atau dicabut.
+- Respons untuk host tanpa akses selalu sama (401 polos) baik port itu hidup maupun tidak, supaya
+  tidak bisa dipakai untuk memindai port.
+
+### Detail yang diputuskan setelah review (semua keputusan saya, bukan dari pemilik)
+
+- **nginx dan penukaran token:** `location /` di host `PORT-dev` memakai `auth_request /_auth`.
+  nginx memasang `X-Forwarded-Host: $host` dan `X-Original-URI: $request_uri`; header `Cookie`
+  asli ikut diteruskan ke auth service. Bila `auth_request` menjawab 401, `error_page 401 =
+  @exchange` meneruskan request ke endpoint `/exchange` di auth service. Bila ada `?t=` yang valid,
+  service memasang cookie dan membalas 302 ke URL tanpa `?t=`; bila tidak valid, 401 polos.
+- **Umur sesi:** `sessions.expires_at` = `min(sekarang + 24 jam, links.expires_at)`. Cookie dari
+  penukaran pada jam ke-23 tidak hidup melewati jam ke-24 link.
+- **Link `owner`:** tidak muncul di daftar link bagikan. Setiap port punya tombol "Cabut semua
+  akses" yang mencabut link `share` dan `owner` untuk port itu.
+- **Hak akses deteksi:** auth service berjalan sebagai user yang sama dengan project dev. Proses
+  milik user lain tetap tampil (dari `ss`), tanpa nama project bila `cwd` tidak terbaca.
+- **Daftar blokir bawaan:** 22, 25, 80, 443, 3306, 5432, 6379, 11211, 27017, 9200, dan port gate.
+  **Diubah 2026-12-18 atas keputusan pemilik produk:** port yang bind ke `::1` atau `0.0.0.0`
+  diblokir: tidak muncul di daftar dan tidak bisa diakses lewat proxy (401 polos). Hanya port yang
+  bind ke `127.0.0.1` yang tampil dan bisa diproxy. Alasan: `0.0.0.0` bisa terjangkau langsung
+  lewat port forwarding tanpa gate, dan `::1` tidak terjangkau oleh `proxy_pass` ke `127.0.0.1`.
+  Konsekuensi: server dev harus dijalankan dengan bind `127.0.0.1` (mis. Vite `--host 127.0.0.1`).
+- **Password pemilik:** subcommand `gate hash-password` mencetak hash argon2id untuk file
+  konfigurasi. Lupa password: jalankan lagi subcommand itu dan ganti hash.
+- **Pemasangan:** nama domain, nama gate, dan sertifikat origin ditulis sebagai placeholder di
+  dokumen pemasangan; pemilik mengisinya saat memasang.
+
+### Keputusan pemilik produk
+
+- **2026-12-18, disetujui pemilik produk:** link terikat ke port **dan** nama project (folder kerja).
+  Alasan: mencegah penerima link melihat project lain bila port dipakai ulang. Konsekuensi yang
+  diterima: link mati bila project dijalankan ulang dari folder lain.
+- **2026-12-18, disetujui pemilik produk:** gate membaca seluruh folder projects, mendeteksi
+  perintah otomatis dari file penanda (composer, package.json, Go, Rust, dll.), dan bisa
+  menjalankan serta menghentikan server dari UI. Custom command boleh dibuat dari UI **dengan
+  password diminta ulang** setiap membuat/mengubah/menghapus. Alasan: pemilik tidak mau masuk
+  terminal; password ulang mencegah sesi bocor menanam perintah.
+
+### Manajer project (ditambahkan 2026-12-18; detail saya, bukan dari pemilik)
+
+- **Folder:** konfigurasi `ProjectsRoot`; subfolder langsung (kedalaman 1, tanpa folder
+  tersembunyi) dianggap project. Konfigurasi `ExcludeDirs` (bawaan `[".wt"]`, diputuskan pemilik
+  2026-12-18: `~/projects/.wt` adalah folder worktree T3 Code) dikecualikan dari pemindaian
+  walau namanya tidak diawali titik. Path hasil `EvalSymlinks` harus tetap di dalam `ProjectsRoot`.
+- **Deteksi perintah** (dibaca ulang tiap permintaan, tidak di-cache): `package.json` (script
+  `dev`, `start`, `serve`, `preview`; runner dari lockfile: `bun`, `pnpm`, `yarn`, else `npm`),
+  `composer.json` (script `dev`/`serve`) dan `artisan` (`php artisan serve`), `go.mod`
+  (`go run .`), `Cargo.toml` (`cargo run`), `manage.py` (`python manage.py runserver`),
+  `pyproject.toml` (script `dev`/`serve`), `bin/rails` (`bin/rails server`). Perintah terdeteksi
+  dijalankan sebagai argv (tanpa shell).
+- **Custom command:** string shell yang dijalankan lewat `sh -c` di folder project, disimpan di
+  SQLite (`custom_commands`). Membuat/mengubah/menghapus meminta `password` di body dan
+  diverifikasi (batas percobaan sama dengan login). Menjalankan tidak meminta password.
+- **API tidak pernah menerima teks perintah untuk dijalankan:** hanya nama folder (harus ada di
+  hasil pemindaian) dan ID perintah (terdeteksi atau custom).
+- **Proses:** grup proses sendiri; env `PORT` (port bebas dalam rentang) dan `HOST=127.0.0.1`
+  sebagai petunjuk; cwd = folder project. Port sebenarnya dibaca dari listener milik grup
+  proses itu. Bila yang listen hanya `0.0.0.0`/`::1`, status "bind terblokir" dengan petunjuk
+  (tidak dibuka). Stop = `SIGTERM` ke grup, `SIGKILL` setelah 5 detik. Log 1000 baris terakhir di
+  memori. Maksimum 8 project berjalan bersamaan (konfigurasi). Restart gate menghentikan semua
+  proses anak (systemd `KillMode=control-group`); status tidak dipulihkan.
+- **Daftar di UI:** semua folder project (status stopped/starting/running/exited) ditambah
+  listener `127.0.0.1` di luar folder projects (mis. yang dijalankan manual lewat terminal).
+- **Audit:** start, stop, dan perubahan custom command ditulis ke log service (journal).
+- **Port tetap per project (ditambahkan 2026-12-18, disetujui pemilik):** port pertama yang dipilih
+  untuk sebuah folder disimpan di SQLite (`project_ports`) dan dipakai di setiap start, supaya
+  link bagikan tidak mati setelah restart. Bila port itu sedang dipakai proses lain saat start,
+  start gagal dengan pesan jelas (port tidak berpindah diam-diam).
+- **Restart dan log langsung (disetujui pemilik 2026-12-18):** tombol Restart (= Stop lalu Start
+  dengan perintah yang sama). Log mengalir lewat SSE (`text/event-stream`); isi awal = 1000 baris
+  terakhir.
+- **Tombol Buka menunggu siap (disetujui pemilik 2026-12-18):** Buka aktif hanya saat status
+  `running` (listener `127.0.0.1` ada). Bila 120 detik setelah start belum ada listener, status
+  tetap `starting` dengan catatan "belum listen setelah 120 detik" (proses tidak dibunuh).
+- **2FA TOTP pemilik (disetujui pemilik 2026-12-18):** login = password + kode 6 digit (RFC 6238,
+  SHA-1, 30 detik, toleransi ±1 langkah, kode dalam langkah yang sama tidak bisa dipakai dua kali).
+  Secret (base32) ada di config, dibuat lewat `gate totp-setup` yang mencetak secret dan URI
+  `otpauth://`. Verifikasi ulang password untuk custom command tetap hanya password (tanpa TOTP).
+  Percobaan kode salah memakai batas yang sama dengan percobaan password.
+
+### Keamanan (poin yang wajib dipenuhi)
+
+### Keamanan (poin yang wajib dipenuhi)
+
+- Token dihapus dari URL lewat redirect; `Referrer-Policy: no-referrer` pada respons penukaran;
+  token tidak dicatat di log nginx (pakai format log yang tidak memuat query untuk host dev).
+- Rentang port allow-list dan blokir eksplisit untuk port sistem/database.
+- Auth service hanya di 127.0.0.1; header host/port dari klien tidak dipercaya.
+- Penerima link mendapat akses penuh ke app dev (termasuk panel admin/debug tanpa login).
+  Antarmuka Bagikan menampilkan peringatan ini.
+
+### Hal yang diserahkan ke pembangun
+
+- Format log nginx dan lokasi file konfigurasi.
+- Tata letak UI gate (sederhana; satu halaman).
+- Catatan per framework: server dev yang memeriksa Host (mis. Vite `server.allowedHosts`, Laravel
+  trusted proxies) perlu diatur. Usulan bawaan: nginx meneruskan Host asli.
+- Cara menjalankan service (systemd) dan dokumen pemasangan.
+
+### Pengujian yang diharapkan
+
+- Unit: pembuatan/penukaran token, kedaluwarsa 24 jam, pencabutan, kecocokan port-host.
+- Integrasi dengan nginx: HTTP biasa, websocket, link kedaluwarsa, link dicabut, port di luar
+  rentang, cookie dari port lain ditolak.
+- Checklist manual: buka dari PC, bagikan ke browser lain, cabut lalu muat ulang.

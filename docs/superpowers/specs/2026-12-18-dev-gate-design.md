@@ -194,6 +194,23 @@ Tugasnya:
   `otpauth://`. Verifikasi ulang password untuk custom command tetap hanya password (tanpa TOTP).
   Percobaan kode salah memakai batas yang sama dengan percobaan password.
 
+### Catatan implementasi (ditambahkan 2026-12-18, keputusan saya)
+
+- **Token sekali pakai ditentukan jenis link:** `RedeemToken` tidak menerima parameter dari pemanggil;
+  link `owner` otomatis sekali pakai dan `share` boleh berkali-kali sampai kedaluwarsa. Alasan:
+  pemanggil tidak tahu jenis link sebelum menukarnya, sehingga parameter bisa melewati batas satu kali.
+- **`Exchange` dan `Authorize`** memeriksa ulang bahwa port masih diizinkan (daftar blokir bisa
+  berubah setelah link dibuat).
+- **`projects.Resolve` wajib menerima `exclude`** (bukan opsional), supaya folder `.wt` tidak lolos
+  karena pemanggil lupa mengisinya.
+- **Perintah Python dari `pyproject.toml`** (tebakan, menunggu konfirmasi pemilik): `uv run <script>`
+  untuk `[project.scripts]` dan `poetry run <script>` untuk `[tool.poetry.scripts]`.
+- **IP klien di belakang Cloudflare:** nginx memakai modul `realip` (`set_real_ip_from` rentang
+  Cloudflare, `real_ip_header CF-Connecting-IP`) dan meneruskan `X-Real-IP $remote_addr`. Header
+  `CF-Connecting-IP` tidak pernah dipercaya langsung, supaya klien yang menjangkau origin tidak bisa
+  memalsukan IP dan menghindari batas percobaan login.
+- **Uji nyata alur nginx + gate:** `scripts/e2e-nginx.sh` (tanpa TLS, tanpa websocket).
+
 ### Keamanan (poin yang wajib dipenuhi)
 
 ### Keamanan (poin yang wajib dipenuhi)

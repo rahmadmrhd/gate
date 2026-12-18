@@ -150,6 +150,89 @@ func TestWeirdHostsAre401NoPanic(t *testing.T) {
 	}
 }
 
+func TestWeirdHostsThroughDispatch(t *testing.T) {
+	cfg := config.Config{Domain: "example.com", GateHost: "gate.example.com", AccessCookie: "gate_s"}
+	gateStub := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte("gate")) })
+	// Host dalam domain tapi port tak sah: DevHost membalas 401 polos yang seragam.
+	for _, host := range []string{
+		"99999-dev.example.com", "65536-dev.example.com", "100000-dev.example.com", "0-dev.example.com",
+		"03000-dev.example.com", "abc-dev.example.com", "-dev.example.com", "ABC-DEV.Example.com",
+		"99999-dev.example.com:443",
+	} {
+		f := &fakeSvc{}
+		h := Dispatch(cfg, gateStub, DevHost(cfg, f))
+		for _, path := range []string{"/_auth", "/exchange"} {
+			w := do(h, path, host, "/a?t="+goodTok, "gate_s", goodSID)
+			isDenied(t, w)
+		}
+		if f.calls != 0 {
+			t.Errorf("host %q menyentuh service", host)
+		}
+	}
+	// Host di luar domain: 404 polos dari Dispatch, DevHost tak tersentuh.
+	for _, host := range []string{"0-dev", "03000-dev", "99999-dev", "abc-dev", "3000-dev.evil.com", "3000-dev.example.com.evil.com", ""} {
+		f := &fakeSvc{}
+		h := Dispatch(cfg, gateStub, DevHost(cfg, f))
+		if w := do(h, "/_auth", host, "", "gate_s", goodSID); w.Code != 404 || f.calls != 0 {
+			t.Errorf("host %q: %d calls=%d", host, w.Code, f.calls)
+		}
+	}
+	// Host sah tetap sampai ke DevHost.
+	h := Dispatch(cfg, gateStub, DevHost(cfg, &fakeSvc{}))
+	if w := do(h, "/_auth", "3000-dev.example.com", "", "gate_s", goodSID); w.Code != 204 {
+		t.Fatalf("host sah: %d", w.Code)
+	}
+	if w := do(h, "/_auth", "3000-dev.example.com:8443", "", "gate_s", goodSID); w.Code != 204 {
+		t.Fatalf("host sah + port: %d", w.Code)
+	}
+	if w := do(h, "/", "gate.example.com", "", "", ""); w.Body.String() != "gate" {
+		t.Fatalf("host gate: %q", w.Body)
+	}
+}
+
+// tokShape: 43 karakter base64url, bentuk token Gate.
+const tokShape = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-_abcde"
+
+func TestAuthTokenParamForcesExchangeEvenWithValidCookie(t *testing.T) {
+	if len(tokShape) != 43 {
+		t.Fatalf("tokShape %d", len(tokShape))
+	}
+	h, _ := newDev("gate_s")
+	for _, uri := range []string{"/?t=" + tokShape, "/a?x=1&t=" + tokShape, "/a?t=" + tokShape + "&y=2"} {
+		isDenied(t, do(h, "/_auth", testHost, uri, "gate_s", goodSID))
+	}
+	// Parameter `t` lain (timestamp Vite, panjang beda) tidak memicu.
+	for _, uri := range []string{"/x.js?t=123", "/x.js?t=1700000000000", "/?t=" + tokShape + "x", "/?t=" + tokShape[:42], "/?t=" + tokShape[:42] + "%2F", "/?token=" + tokShape, "/"} {
+		if w := do(h, "/_auth", testHost, uri, "gate_s", goodSID); w.Code != 204 {
+			t.Errorf("%s: %d", uri, w.Code)
+		}
+	}
+}
+
+func TestExchangeFailWithValidCookieRedirectsClean(t *testing.T) {
+	h, _ := newDev("gate_s")
+	w := do(h, "/exchange", testHost, "/app?x=1&t="+tokShape, "gate_s", goodSID)
+	if w.Code != 302 || w.Header().Get("Location") != "/app?x=1" {
+		t.Fatalf("%d %q", w.Code, w.Header().Get("Location"))
+	}
+	if w.Header().Get("Referrer-Policy") != "no-referrer" || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("header: %v", w.Header())
+	}
+	if len(w.Result().Cookies()) != 0 {
+		t.Fatalf("tak boleh set cookie: %v", w.Result().Cookies())
+	}
+	// Tanpa cookie, atau cookie tak sah: tetap 401.
+	isDenied(t, do(h, "/exchange", testHost, "/app?t="+tokShape, "", ""))
+	isDenied(t, do(h, "/exchange", testHost, "/app?t="+tokShape, "gate_s", "sid-salah"))
+	// Cookie sah milik port lain tidak menolong.
+	isDenied(t, do(h, "/exchange", "4000-dev.example.com", "/app?t="+tokShape, "gate_s", goodSID))
+	// Token sah: 302 + cookie, seperti sebelumnya.
+	w = do(h, "/exchange", testHost, "/app?t="+goodTok, "gate_s", goodSID)
+	if w.Code != 302 || len(w.Result().Cookies()) != 1 {
+		t.Fatalf("token sah: %d %v", w.Code, w.Result().Cookies())
+	}
+}
+
 func TestDeadPortAndNoCookieSameResponse(t *testing.T) {
 	h, _ := newDev("gate_s")
 	noCookie := do(h, "/_auth", testHost, "", "", "")

@@ -53,17 +53,24 @@ func (h *devHost) auth(w http.ResponseWriter, r *http.Request) {
 		deny(w)
 		return
 	}
-	c, err := r.Cookie(h.cfg.AccessCookie)
-	if err != nil || c.Value == "" {
+	// URL yang membawa token Gate harus lewat @exchange walau cookie sudah valid;
+	// kalau tidak, token (kredensial) bisa terbawa ke aplikasi dev (Referer, log, dll).
+	if _, rawQuery, _ := strings.Cut(r.Header.Get("X-Original-URI"), "?"); hasTokenParam(rawQuery) {
 		deny(w)
 		return
 	}
-	if err := h.svc.Authorize(r.Context(), port, c.Value); err != nil {
+	if !h.authorized(r, port) {
 		deny(w)
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// authorized: request membawa cookie akses yang lolos Authorize untuk port itu.
+func (h *devHost) authorized(r *http.Request, port int) bool {
+	c, err := r.Cookie(h.cfg.AccessCookie)
+	return err == nil && c.Value != "" && h.svc.Authorize(r.Context(), port, c.Value) == nil
 }
 
 func (h *devHost) exchange(w http.ResponseWriter, r *http.Request) {
@@ -80,6 +87,12 @@ func (h *devHost) exchange(w http.ResponseWriter, r *http.Request) {
 	}
 	sid, exp, err := h.svc.Exchange(r.Context(), port, tok)
 	if err != nil {
+		// Token tak berlaku (mis. sudah terpakai) tapi pengunjung sudah punya cookie sah:
+		// cukup buang token dari URL, jangan tampilkan 401.
+		if h.authorized(r, port) {
+			h.redirectClean(w, path, rest)
+			return
+		}
 		deny(w)
 		return
 	}
@@ -94,10 +107,42 @@ func (h *devHost) exchange(w http.ResponseWriter, r *http.Request) {
 		Secure:   true,
 		SameSite: http.SameSiteLaxMode,
 	})
+	h.redirectClean(w, path, rest)
+}
+
+// redirectClean mengalihkan (302) ke URL tanpa parameter `t`.
+func (h *devHost) redirectClean(w http.ResponseWriter, path, rest string) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Location", redirectTarget(path, rest))
 	w.WriteHeader(http.StatusFound)
+}
+
+// tokenLen: panjang token Gate (32 byte base64url tanpa padding).
+const tokenLen = 43
+
+// hasTokenParam: ada parameter `t` yang nilainya berbentuk token Gate. Parameter `t` lain
+// (mis. timestamp Vite `?t=1700000000000`) tidak dihitung.
+func hasTokenParam(rawQuery string) bool {
+	for _, kv := range strings.Split(rawQuery, "&") {
+		if k, v, _ := strings.Cut(kv, "="); k == "t" && isTokenShape(v) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTokenShape(v string) bool {
+	if len(v) != tokenLen {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // splitToken mengambil nilai `t` pertama dari query mentah dan mengembalikan

@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -17,8 +18,8 @@ import (
 )
 
 type runCall struct {
-	op, project, dir, shell string
-	argv                    []string
+	op, project, dir, shell, commandID string
+	argv                               []string
 }
 
 // fakeRunner mencatat panggilan; tidak menjalankan proses apa pun.
@@ -26,37 +27,59 @@ type fakeRunner struct {
 	mu      sync.Mutex
 	calls   []runCall
 	status  map[string]runner.Status
+	ports   map[string]int // port tetap tersimpan (PortOf)
 	err     error
+	statusN int // jumlah panggilan Status
+	allN    int // jumlah panggilan StatusAll
 	history []string
 	live    chan string
 	cancels int
 }
 
 func newFakeRunner() *fakeRunner {
-	return &fakeRunner{status: map[string]runner.Status{}, live: make(chan string, 8)}
+	return &fakeRunner{status: map[string]runner.Status{}, ports: map[string]int{}, live: make(chan string, 8)}
 }
 
-func (f *fakeRunner) rec(op, project, dir string, argv []string, shell string) error {
+func (f *fakeRunner) rec(op, project, dir string, argv []string, shell, commandID string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.calls = append(f.calls, runCall{op, project, dir, shell, argv})
+	f.calls = append(f.calls, runCall{op, project, dir, shell, commandID, argv})
 	return f.err
 }
 
-func (f *fakeRunner) Start(_ context.Context, p, d string, a []string, s string) error {
-	return f.rec("start", p, d, a, s)
+func (f *fakeRunner) Start(_ context.Context, p, d string, a []string, s, id string) error {
+	return f.rec("start", p, d, a, s, id)
 }
-func (f *fakeRunner) Restart(_ context.Context, p, d string, a []string, s string) error {
-	return f.rec("restart", p, d, a, s)
+func (f *fakeRunner) Restart(_ context.Context, p, d string, a []string, s, id string) error {
+	return f.rec("restart", p, d, a, s, id)
 }
-func (f *fakeRunner) Stop(_ context.Context, p string) error { return f.rec("stop", p, "", nil, "") }
+func (f *fakeRunner) Stop(_ context.Context, p string) error {
+	return f.rec("stop", p, "", nil, "", "")
+}
 func (f *fakeRunner) Status(_ context.Context, p string) runner.Status {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.statusN++
 	if st, ok := f.status[p]; ok {
 		return st
 	}
 	return runner.Status{Project: p, State: runner.StateStopped}
+}
+func (f *fakeRunner) StatusAll(context.Context) map[string]runner.Status {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.allN++
+	out := make(map[string]runner.Status, len(f.status))
+	for k, v := range f.status {
+		out[k] = v
+	}
+	return out
+}
+func (f *fakeRunner) PortOf(_ context.Context, p string) (int, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	port, ok := f.ports[p]
+	return port, ok
 }
 func (f *fakeRunner) Subscribe(string) ([]string, <-chan string, func()) {
 	f.mu.Lock()
@@ -449,14 +472,24 @@ func TestFoldersIncludesExternalListeners(t *testing.T) {
 func TestFoldersWithoutRootOnlyExternal(t *testing.T) {
 	e := newGate(t)
 	c := e.login(t)
-	// Gate baru tanpa ProjectsRoot.
-	cfgNoRoot := Gate(e.cfg, e.auth, e.svc, func(context.Context) ([]discover.Listener, error) { return e.scan, nil }, e.run, e.st)
+	e.mkProject(t, "app") // ada folder project di root lama
+	scan := func(context.Context) ([]discover.Listener, error) { return e.scan, nil }
+
+	// Sanity: dengan root, folder "app" muncul sebagai entri bernama state.
+	if w := e.json("GET", "/api/folders", "", c); !strings.Contains(w.Body.String(), `"state"`) || !strings.Contains(w.Body.String(), `"name":"app"`) {
+		t.Fatalf("sanity: folder app tidak muncul: %s", w.Body)
+	}
+
+	cfg := e.cfg // salinan; root dikosongkan hanya di salinan
+	cfg.ProjectsRoot = ""
+	h := Gate(cfg, e.auth, e.svc, scan, e.run, e.st)
 	r := httptest.NewRequest("GET", "/api/folders", nil)
 	r.AddCookie(c)
 	w := httptest.NewRecorder()
-	cfgNoRoot.ServeHTTP(w, r)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"external":true`) || strings.Contains(w.Body.String(), `"state"`) {
-		t.Fatalf("%d %s", w.Code, w.Body)
+	h.ServeHTTP(w, r)
+	body := w.Body.String()
+	if w.Code != 200 || !strings.Contains(body, `"external":true`) || strings.Contains(body, `"state"`) || strings.Contains(body, `"name":"app"`) {
+		t.Fatalf("%d %s", w.Code, body)
 	}
 }
 
@@ -464,13 +497,169 @@ func TestBlockedStateNotShareableFromUI(t *testing.T) {
 	e := newGate(t)
 	c := e.login(t)
 	e.mkProject(t, "app")
-	e.run.status["app"] = runner.Status{Project: "app", State: runner.StateBlocked, Port: 5173}
-	// 5173 bind 0.0.0.0: tidak ada listener 127.0.0.1, probe menolak.
+	// 5173 bind 0.0.0.0 (ada di e.scan): runner melaporkan blocked, tak ada listener 127.0.0.1.
+	e.run.status["app"] = runner.Status{Project: "app", State: runner.StateBlocked, Port: 5173, CommandID: "npm:dev"}
+
+	w := e.json("GET", "/api/folders", "", c)
+	var got []struct {
+		Name  string `json:"name"`
+		State string `json:"state"`
+		Port  int    `json:"port"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, f := range got {
+		if f.Name == "app" {
+			found = true
+			if f.State != "blocked" || f.Port != 5173 {
+				t.Fatalf("state blocked tidak dikembalikan apa adanya: %+v", f)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("folder app hilang: %s", w.Body)
+	}
 	for _, path := range []string{"/api/links", "/api/open"} {
 		w := e.json("POST", path, `{"port":5173}`, c)
 		if w.Code != 400 || !strings.Contains(w.Body.String(), "port tidak tersedia") {
 			t.Errorf("%s: %d %s", path, w.Code, w.Body)
 		}
+	}
+}
+
+func TestFoldersUsesStatusAllOnce(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	for _, n := range []string{"a", "b", "c", "d"} {
+		e.mkProject(t, n)
+	}
+	scans := 0
+	e.h = Gate(e.cfg, e.auth, e.svc, func(context.Context) ([]discover.Listener, error) { scans++; return e.scan, nil }, e.run, e.st)
+	if w := e.json("GET", "/api/folders", "", c); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if e.run.allN != 1 || e.run.statusN != 0 || scans != 1 {
+		t.Fatalf("StatusAll=%d Status=%d scan=%d, harus 1/0/1", e.run.allN, e.run.statusN, scans)
+	}
+}
+
+func TestFoldersScanErrorStill200WithoutExternal(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	e.mkProject(t, "app")
+	e.h = Gate(e.cfg, e.auth, e.svc, func(context.Context) ([]discover.Listener, error) { return nil, errScan }, e.run, e.st)
+	w := e.json("GET", "/api/folders", "", c)
+	if w.Code != 200 || strings.Contains(w.Body.String(), `"external":true`) || !strings.Contains(w.Body.String(), `"name":"app"`) {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}
+
+var errScan = errors.New("scan gagal")
+
+func TestFolderJSONCommandIDAndStoppedPort(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	e.mkProject(t, "run")
+	e.mkProject(t, "mati")
+	e.mkProject(t, "baru")
+	e.run.status["run"] = runner.Status{Project: "run", State: runner.StateRunning, Port: 3001, CommandID: "npm:dev"}
+	e.run.status["mati"] = runner.Status{Project: "mati", State: runner.StateStopped}
+	e.run.ports["mati"] = 3002 // port tetap tersimpan walau stopped
+	w := e.json("GET", "/api/folders", "", c)
+	var got []struct {
+		Name      string `json:"name"`
+		State     string `json:"state"`
+		Port      int    `json:"port"`
+		CommandID string `json:"commandId"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	m := map[string]int{}
+	cid := map[string]string{}
+	for _, f := range got {
+		m[f.Name], cid[f.Name] = f.Port, f.CommandID
+	}
+	if m["run"] != 3001 || m["mati"] != 3002 || m["baru"] != 0 {
+		t.Fatalf("port salah: %v (%s)", m, w.Body)
+	}
+	if cid["run"] != "npm:dev" || cid["mati"] != "" || cid["baru"] != "" {
+		t.Fatalf("commandId salah: %v", cid)
+	}
+}
+
+func TestExitedStatusKeepsPortAndCommandID(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	e.mkProject(t, "app")
+	e.run.status["app"] = runner.Status{Project: "app", State: runner.StateExited, Port: 3005, CommandID: "npm:dev", ExitErr: "exit status 1"}
+	w := e.json("GET", "/api/folders", "", c)
+	if !strings.Contains(w.Body.String(), `"port":3005`) || !strings.Contains(w.Body.String(), `"commandId":"npm:dev"`) {
+		t.Fatalf("%s", w.Body)
+	}
+}
+
+func TestStartPassesCommandID(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	e.mkProject(t, "app")
+	if w := e.json("POST", "/api/folders/app/start", `{"commandId":"npm:dev"}`, c); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if got := e.run.last(); got.commandID != "npm:dev" {
+		t.Fatalf("commandID tak diteruskan: %+v", got)
+	}
+}
+
+func TestRestartWithoutBodyUsesRunningCommand(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	e.mkProject(t, "app")
+	id, _ := e.st.AddCustom(context.Background(), "app", "tunnel", "echo hi")
+	cid := "custom:" + itoa(id)
+	e.run.status["app"] = runner.Status{Project: "app", State: runner.StateRunning, Port: 3001, CommandID: cid}
+	if w := e.json("POST", "/api/folders/app/restart", `{}`, c); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	got := e.run.last()
+	if got.op != "restart" || got.commandID != cid || got.shell != "echo hi" || len(got.argv) != 0 {
+		t.Fatalf("restart harus memakai perintah yang sedang jalan: %+v", got)
+	}
+	// commandId eksplisit tetap dihormati dan divalidasi.
+	if w := e.json("POST", "/api/folders/app/restart", `{"commandId":"npm:dev"}`, c); w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if got := e.run.last(); got.commandID != "npm:dev" {
+		t.Fatalf("%+v", got)
+	}
+}
+
+func TestRestartWithoutAnyCommand400(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	e.mkProject(t, "app") // stopped, tak pernah jalan: CommandID kosong
+	w := e.json("POST", "/api/folders/app/restart", `{}`, c)
+	if w.Code != 400 || !strings.Contains(w.Body.String(), "tidak ada perintah untuk dijalankan ulang") {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if n := e.run.count(); n != 0 {
+		t.Fatalf("runner dipanggil %d kali", n)
+	}
+}
+
+func TestRestartStaleCommandID400(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	e.mkProject(t, "app")
+	// custom yang sudah dihapus: ID di Status tak lagi ada, tetap lewat validasi findCommand.
+	e.run.status["app"] = runner.Status{Project: "app", State: runner.StateRunning, CommandID: "custom:999"}
+	if w := e.json("POST", "/api/folders/app/restart", `{}`, c); w.Code != 400 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if n := e.run.count(); n != 0 {
+		t.Fatalf("runner dipanggil %d kali", n)
 	}
 }
 
@@ -566,5 +755,79 @@ func TestAppJSNoInnerHTML(t *testing.T) {
 				t.Errorf("%s memakai %s", f, bad)
 			}
 		}
+	}
+}
+
+// openStream memulai stream log di goroutine; mengembalikan writer, pembatal, dan kanal selesai.
+func (e *gateEnv) openStream(c *http.Cookie) (*syncBuf, context.CancelFunc, <-chan struct{}) {
+	ctx, cancel := context.WithCancel(context.Background())
+	r := httptest.NewRequest("GET", "/api/folders/app/log", nil).WithContext(ctx)
+	r.AddCookie(c)
+	w := &syncBuf{hdr: http.Header{}}
+	done := make(chan struct{})
+	go func() { e.h.ServeHTTP(w, r); close(done) }()
+	return w, cancel, done
+}
+
+func waitStr(t *testing.T, w *syncBuf, sub string) {
+	t.Helper()
+	for i := 0; i < 300; i++ {
+		if strings.Contains(w.String(), sub) {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("tidak muncul %q: %q", sub, w.String())
+}
+
+func TestLogStreamStopsAfterLogout(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	e.mkProject(t, "app")
+	w, cancel, done := e.openStream(c)
+	defer cancel()
+	waitStr(t, w, ": ok")
+	e.run.live <- "sebelum logout"
+	waitStr(t, w, "sebelum logout")
+
+	if lw := e.json("POST", "/api/logout", `{}`, c); lw.Code != 200 {
+		t.Fatalf("logout %d", lw.Code)
+	}
+	e.run.live <- "sesudah logout"
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stream tidak berhenti setelah logout")
+	}
+	if strings.Contains(w.String(), "sesudah logout") {
+		t.Fatalf("baris terkirim setelah logout: %q", w.String())
+	}
+}
+
+func TestLogStreamLimit16(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	e.mkProject(t, "app")
+	var cancels []context.CancelFunc
+	var dones []<-chan struct{}
+	for i := 0; i < maxLogStreams; i++ {
+		w, cancel, done := e.openStream(c)
+		cancels, dones = append(cancels, cancel), append(dones, done)
+		waitStr(t, w, ": ok")
+	}
+	if w := e.json("GET", "/api/folders/app/log", "", c); w.Code != 429 || !strings.Contains(w.Body.String(), "terlalu banyak stream log") {
+		t.Fatalf("stream ke-17: %d %s", w.Code, w.Body)
+	}
+	// Melepas satu stream membebaskan slotnya.
+	cancels[0]()
+	<-dones[0]
+	w, cancel, _ := e.openStream(c)
+	waitStr(t, w, ": ok")
+	cancel()
+	for _, cn := range cancels[1:] {
+		cn()
+	}
+	for _, d := range dones[1:] {
+		<-d
 	}
 }

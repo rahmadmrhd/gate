@@ -94,16 +94,17 @@ function externalRow(f) {
   const info = el('div', undefined, 'grow');
   info.append(el('strong', f.name), document.createTextNode(' '), el('span', 'manual', 'tag'),
     el('small', ':' + f.port + (f.cmd ? ' · ' + f.cmd : '')));
-  li.append(info, actionsFor(f.name, f.port, true));
+  li.append(info, actionsFor(f.name, f.port, true, true));
   return li;
 }
 
-function actionsFor(name, port, enabled) {
+// Buka/Bagikan hanya saat project melayani (enabled); "Cabut semua akses" cukup bila port diketahui.
+function actionsFor(name, port, enabled, canRevoke) {
   const box = el('div', undefined, 'actions');
   box.append(
     button('Buka', () => openProject(port), undefined, !enabled),
     button('Bagikan', () => openShare(name, port), undefined, !enabled),
-    button('Cabut semua akses', () => revokeAll(port), 'danger', !enabled),
+    button('Cabut semua akses', () => revokeAll(port), 'danger', !canRevoke),
   );
   return box;
 }
@@ -116,6 +117,8 @@ function folderRow(f) {
   info.append(head);
   const bits = [];
   if (f.port) bits.push(':' + f.port);
+  const running = (f.commands || []).find((c) => c.id === f.commandId);
+  if (running && f.state !== 'stopped') bits.push('perintah: ' + (running.custom ? '[custom] ' : '') + running.label);
   if (f.note) bits.push(f.note);
   if (f.state === 'blocked') bits.push('bind terblokir: server harus listen di 127.0.0.1, bukan 0.0.0.0 atau ::1');
   if (f.exitErr) bits.push('berhenti: ' + f.exitErr);
@@ -144,12 +147,13 @@ function folderRow(f) {
   box.append(
     button('Jalankan', () => folderAction(f.name, 'start', { commandId: chosen[f.name] }), undefined, active || !hasCmd),
     button('Stop', () => folderAction(f.name, 'stop', {}), 'danger', !active),
-    button('Restart', () => folderAction(f.name, 'restart', { commandId: chosen[f.name] }), undefined, !hasCmd || f.state === 'stopped'),
+    // Restart memakai perintah yang sedang/terakhir jalan (diputuskan server), bukan pilihan dropdown.
+    button('Restart', () => folderAction(f.name, 'restart', {}), undefined, !f.commandId),
     button('Log', () => openLog(f.name)),
     button('Perintah custom', () => openCustom(f.name)),
   );
   li.append(box);
-  const share = actionsFor(f.name, f.port, f.state === 'running');
+  const share = actionsFor(f.name, f.port, f.state === 'running', f.port > 0);
   li.append(share);
   return li;
 }

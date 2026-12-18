@@ -23,14 +23,17 @@ const (
 	maxCustomName    = 60
 	maxCustomCommand = 2000
 	sseHeartbeat     = 15 * time.Second
+	maxLogStreams    = 16 // batas stream log serentak (global)
 )
 
 // projectRunner adalah bagian runner.Runner yang dipakai handler folder.
 type projectRunner interface {
-	Start(ctx context.Context, project, dir string, argv []string, shell string) error
+	Start(ctx context.Context, project, dir string, argv []string, shell, commandID string) error
 	Stop(ctx context.Context, project string) error
-	Restart(ctx context.Context, project, dir string, argv []string, shell string) error
+	Restart(ctx context.Context, project, dir string, argv []string, shell, commandID string) error
 	Status(ctx context.Context, project string) runner.Status
+	StatusAll(ctx context.Context) map[string]runner.Status
+	PortOf(ctx context.Context, project string) (port int, ok bool)
 	Subscribe(project string) (history []string, live <-chan string, cancel func())
 }
 
@@ -56,14 +59,15 @@ type commandJSON struct {
 }
 
 type folderJSON struct {
-	Name     string        `json:"name"`
-	State    runner.State  `json:"state"`
-	Port     int           `json:"port"`
-	PID      int           `json:"pid"`
-	Note     string        `json:"note"`
-	ExitErr  string        `json:"exitErr"`
-	Commands []commandJSON `json:"commands"`
-	External bool          `json:"external"`
+	Name      string        `json:"name"`
+	State     runner.State  `json:"state"`
+	Port      int           `json:"port"`
+	PID       int           `json:"pid"`
+	Note      string        `json:"note"`
+	ExitErr   string        `json:"exitErr"`
+	CommandID string        `json:"commandId"` // perintah yang sedang/terakhir jalan; kosong bila stopped
+	Commands  []commandJSON `json:"commands"`
+	External  bool          `json:"external"`
 }
 
 type externalJSON struct {
@@ -119,8 +123,12 @@ func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
 			writeErr(w, http.StatusInternalServerError, "gagal membaca folder project")
 			return
 		}
+		all := g.runner.StatusAll(ctx) // satu kali scan untuk semua folder
 		for _, p := range ps {
-			st := g.runner.Status(ctx, p.Name)
+			st, known := all[p.Name]
+			if !known { // runner tak mengenal project ini: berarti stopped
+				st = runner.Status{Project: p.Name, State: runner.StateStopped}
+			}
 			cmds, err := g.commands(ctx, p)
 			if err != nil {
 				writeErr(w, http.StatusInternalServerError, "terjadi kesalahan")
@@ -129,17 +137,26 @@ func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
 			if (st.State == runner.StateRunning || st.State == runner.StateBlocked) && st.Port > 0 {
 				owned[st.Port] = true
 			}
+			port := st.Port
+			if st.State == runner.StateStopped || st.State == runner.StateExited {
+				// Port tetap tersimpan walau project mati, supaya "Cabut semua akses" tetap bisa dipakai.
+				if fp, ok := g.runner.PortOf(ctx, p.Name); ok {
+					port = fp
+				}
+			}
 			out = append(out, folderJSON{
-				Name: p.Name, State: st.State, Port: st.Port, PID: st.PID,
-				Note: st.Note, ExitErr: st.ExitErr, Commands: cmds,
+				Name: p.Name, State: st.State, Port: port, PID: st.PID,
+				Note: st.Note, ExitErr: st.ExitErr, CommandID: st.CommandID, Commands: cmds,
 			})
 		}
 	}
-	if ls, err := g.scan(ctx); err == nil {
-		for _, l := range discover.Eligible(ls, g.cfg.PortAllowed) {
-			if !owned[l.Port] {
-				out = append(out, externalJSON{Name: discover.DisplayName(l.Project), Port: l.Port, Cmd: l.Cmd, External: true})
-			}
+	ls, err := g.scan(ctx)
+	if err != nil {
+		slog.Warn("scan listener", "err", err)
+	}
+	for _, l := range discover.Eligible(ls, g.cfg.PortAllowed) {
+		if !owned[l.Port] {
+			out = append(out, externalJSON{Name: discover.DisplayName(l.Project), Port: l.Port, Cmd: l.Cmd, External: true})
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -187,6 +204,7 @@ func runnerErr(w http.ResponseWriter, err error) {
 }
 
 // startOrRestart: body hanya {commandId}; teks perintah tidak pernah diterima.
+// Pada restart commandId opsional: kosong berarti pakai perintah yang sedang/terakhir jalan.
 func (g *gate) startOrRestart(restart bool) func(http.ResponseWriter, *http.Request, string) {
 	return func(w http.ResponseWriter, r *http.Request, _ string) {
 		p, ok := g.resolve(w, r.PathValue("name"))
@@ -199,6 +217,13 @@ func (g *gate) startOrRestart(restart bool) func(http.ResponseWriter, *http.Requ
 		if !decode(w, r, &in) {
 			return
 		}
+		if restart && in.CommandID == "" {
+			in.CommandID = g.runner.Status(r.Context(), p.Name).CommandID
+			if in.CommandID == "" {
+				writeErr(w, http.StatusBadRequest, "tidak ada perintah untuk dijalankan ulang")
+				return
+			}
+		}
 		argv, shell, found, err := g.findCommand(r.Context(), p, in.CommandID)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "terjadi kesalahan")
@@ -210,10 +235,10 @@ func (g *gate) startOrRestart(restart bool) func(http.ResponseWriter, *http.Requ
 		}
 		action := "start"
 		if restart {
-			err = g.runner.Restart(r.Context(), p.Name, p.Dir, argv, shell)
+			err = g.runner.Restart(r.Context(), p.Name, p.Dir, argv, shell, in.CommandID)
 			action = "restart"
 		} else {
-			err = g.runner.Start(r.Context(), p.Name, p.Dir, argv, shell)
+			err = g.runner.Start(r.Context(), p.Name, p.Dir, argv, shell, in.CommandID)
 		}
 		if err != nil {
 			runnerErr(w, err)
@@ -241,11 +266,18 @@ func (g *gate) stop(w http.ResponseWriter, r *http.Request, _ string) {
 }
 
 // logStream mengalirkan log lewat SSE: riwayat dulu, lalu baris baru, sampai klien putus.
-func (g *gate) logStream(w http.ResponseWriter, r *http.Request, _ string) {
+// Sesi pemilik dicek ulang sebelum tiap kiriman, jadi logout menghentikan stream.
+func (g *gate) logStream(w http.ResponseWriter, r *http.Request, sid string) {
 	p, ok := g.resolve(w, r.PathValue("name"))
 	if !ok {
 		return
 	}
+	if g.logStreams.Add(1) > maxLogStreams {
+		g.logStreams.Add(-1)
+		writeErr(w, http.StatusTooManyRequests, "terlalu banyak stream log")
+		return
+	}
+	defer g.logStreams.Add(-1)
 	history, live, cancel := g.runner.Subscribe(p.Name)
 	defer cancel()
 
@@ -256,6 +288,9 @@ func (g *gate) logStream(w http.ResponseWriter, r *http.Request, _ string) {
 	w.WriteHeader(http.StatusOK)
 	rc := http.NewResponseController(w)
 	send := func(s string) bool {
+		if !g.auth.Valid(sid) {
+			return false
+		}
 		if _, err := fmt.Fprint(w, s); err != nil {
 			return false
 		}

@@ -10,6 +10,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -124,7 +125,7 @@ func serve(args []string) error {
 	defer st.Close()
 
 	svc := links.New(st, discover.Lookup, cfg.PortAllowed, time.Now)
-	auth := ownerauth.New(cfg.PasswordHash, cfg.TOTPSecret, time.Now)
+	auth := ownerauth.New(cfg.PasswordHash, cfg.TOTPSecret, time.Now).WithStepStore(st)
 	run := runner.New(cfg.MaxRunning, discover.Scan, st, cfg.PortMin, cfg.PortMax,
 		func(p int) bool { return !cfg.PortAllowed(p) })
 	handler := web.Dispatch(cfg, web.Gate(cfg, auth, svc, discover.Scan, run, st), web.DevHost(cfg, svc))
@@ -140,6 +141,9 @@ func serve(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	purgeDone := make(chan struct{})
+	go func() { defer close(purgeDone); purgeLoop(ctx, st) }()
+	defer func() { stop(); <-purgeDone }() // tunggu goroutine purge selesai sebelum store ditutup
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
 	fmt.Fprintln(os.Stderr, "gate: mendengarkan di", cfg.Listen)
@@ -155,4 +159,35 @@ func serve(args []string) error {
 	err = srv.Shutdown(shutCtx)
 	run.StopAll() // hentikan semua proses project sebelum keluar
 	return err
+}
+
+// purger adalah bagian store.Store untuk pembersihan berkala.
+type purger interface {
+	PurgeExpired(ctx context.Context, now time.Time) (int64, error)
+}
+
+// purgeLoop menghapus sesi dan link kedaluwarsa saat start lalu tiap jam, sampai ctx batal.
+func purgeLoop(ctx context.Context, st purger) {
+	purge := func() {
+		n, err := st.PurgeExpired(ctx, time.Now())
+		switch {
+		case err != nil:
+			if ctx.Err() == nil {
+				slog.Warn("purge kedaluwarsa gagal", "err", err)
+			}
+		case n > 0:
+			slog.Info("purge kedaluwarsa", "baris", n)
+		}
+	}
+	purge()
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			purge()
+		}
+	}
 }

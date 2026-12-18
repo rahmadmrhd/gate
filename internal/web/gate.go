@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -93,7 +94,9 @@ func Gate(cfg config.Config, auth ownerAuth, svc linkService, scan func(context.
 }
 
 // Dispatch mengarahkan request berdasarkan X-Forwarded-Host (dipasang nginx):
-// host gate -> gate, host `PORT-dev.<domain>` -> devHost, selain itu 404 polos.
+// host gate -> gate, host berakhiran `-dev.<domain>` -> devHost, selain itu 404 polos.
+// Host `-dev` yang port-nya tak sah (0-dev, 99999-dev, abc-dev) tetap ke devHost supaya
+// membalas 401 polos yang sama dengan penolakan lain.
 func Dispatch(cfg config.Config, gate, devHost http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := strings.ToLower(r.Header.Get("X-Forwarded-Host"))
@@ -104,7 +107,7 @@ func Dispatch(cfg config.Config, gate, devHost http.Handler) http.Handler {
 			gate.ServeHTTP(w, r)
 			return
 		}
-		if _, ok := cfg.PortFromHost(host); ok {
+		if strings.HasSuffix(host, "-dev."+strings.ToLower(cfg.Domain)) {
 			devHost.ServeHTTP(w, r)
 			return
 		}
@@ -119,6 +122,8 @@ type gate struct {
 	scan   func(context.Context) ([]discover.Listener, error)
 	runner projectRunner
 	custom customStore
+
+	logStreams atomic.Int32 // jumlah stream log yang sedang terbuka
 }
 
 func (g *gate) static(name, ctype string) http.HandlerFunc {

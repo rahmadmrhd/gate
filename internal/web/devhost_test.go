@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,8 +21,10 @@ const (
 
 // fakeSvc: hanya (port 3000, goodSID) dan (port 3000, goodTok) yang lolos.
 type fakeSvc struct {
-	calls int
-	exp   time.Time
+	calls      int
+	exp        time.Time
+	knownErr   error    // bila diisi, KnownToken mengembalikan galat ini
+	knownCalls []string // token yang diperiksa KnownToken, berurutan
 }
 
 func (f *fakeSvc) Authorize(_ context.Context, port int, sid string) error {
@@ -41,8 +44,12 @@ func (f *fakeSvc) Exchange(_ context.Context, port int, tok string) (string, tim
 }
 
 // KnownToken: hanya goodTok dan tokShape (token Gate yang sudah tak berlaku) yang pernah diterbitkan.
-func (f *fakeSvc) KnownToken(_ context.Context, tok string) bool {
-	return tok == goodTok || tok == tokShape
+func (f *fakeSvc) KnownToken(_ context.Context, tok string) (bool, error) {
+	f.knownCalls = append(f.knownCalls, tok)
+	if f.knownErr != nil {
+		return false, f.knownErr
+	}
+	return tok == goodTok || tok == tokShape, nil
 }
 
 func newDev(cookie string) (http.Handler, *fakeSvc) {
@@ -363,5 +370,80 @@ func TestDuplicateAccessCookieDenied(t *testing.T) {
 	// Nama mirip tidak dihitung.
 	if w := mk("/_auth", "/", "xgate_s=1; gate_s="+goodSID+"; gate_s_x=2"); w.Code != 204 {
 		t.Fatalf("nama mirip tidak boleh dihitung: %d", w.Code)
+	}
+}
+
+// Putaran perbaikan 3, butir 3: nama cookie dengan spasi sebelum `=` tetap dihitung sebagai cookie akses.
+func TestDuplicateAccessCookieWithSpaceBeforeEquals(t *testing.T) {
+	h, _ := newDev("gate_s")
+	mk := func(cookie string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "/_auth", nil)
+		r.Header.Set("X-Forwarded-Host", testHost)
+		r.Header.Set("Cookie", cookie)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	// Go membaca `gate_s =x` sebagai cookie gate_s; harus ikut dihitung sebagai duplikat.
+	for _, c := range []string{
+		"gate_s=" + goodSID + "; gate_s =lain",
+		"gate_s =lain; gate_s=" + goodSID,
+		"gate_s=" + goodSID + ";  gate_s \t=lain",
+	} {
+		isDenied(t, mk(c))
+	}
+	// Satu cookie bernama dengan spasi tetap satu: tidak ditolak karena duplikat.
+	if w := mk("gate_s =" + goodSID); w.Code != 204 {
+		t.Fatalf("satu cookie dengan spasi harus lolos: %d", w.Code)
+	}
+}
+
+// Putaran perbaikan 3, butir 4: paling banyak maxTokenChecks parameter `t` berbentuk token diperiksa ke DB;
+// sisanya diabaikan, bukan dianggap token Gate (token Gate sah di urutan ke-5 tidak ditukar).
+func TestTokenShapedParamsCheckedAtMostFour(t *testing.T) {
+	h, f := newDev("gate_s")
+	var q []string
+	for i := 0; i < 10; i++ {
+		q = append(q, "t="+strings.Repeat(string(rune('A'+i)), 43))
+	}
+	// Tanpa token Gate sungguhan: pemeriksaan DB berhenti di 4, dan jawaban tetap 204 (semua milik app).
+	if w := do(h, "/_auth", testHost, "/?"+strings.Join(q, "&"), "gate_s", goodSID); w.Code != 204 {
+		t.Fatalf("%d", w.Code)
+	}
+	if len(f.knownCalls) != maxTokenChecks {
+		t.Fatalf("KnownToken dipanggil %d kali, mau %d", len(f.knownCalls), maxTokenChecks)
+	}
+	// Token Gate sah di urutan ke-5 diabaikan: dianggap parameter app, tidak ditukar.
+	f.knownCalls = nil
+	uri := "/?" + strings.Join(q[:4], "&") + "&t=" + goodTok
+	isDenied(t, do(h, "/exchange", testHost, uri, "", ""))
+	if len(f.knownCalls) != maxTokenChecks {
+		t.Fatalf("exchange: KnownToken dipanggil %d kali", len(f.knownCalls))
+	}
+	// Token Gate sah di urutan ke-4 masih ditukar.
+	uri = "/?" + strings.Join(q[:3], "&") + "&t=" + goodTok
+	if w := do(h, "/exchange", testHost, uri, "", ""); w.Code != 302 {
+		t.Fatalf("token di urutan ke-4 harus ditukar: %d", w.Code)
+	}
+	// Parameter t yang tidak berbentuk token tidak memakai jatah.
+	f.knownCalls = nil
+	uri = "/?t=1&t=2&t=3&t=4&t=5&t=" + goodTok
+	if w := do(h, "/exchange", testHost, uri, "", ""); w.Code != 302 {
+		t.Fatalf("t non-token tak boleh memakai jatah: %d", w.Code)
+	}
+}
+
+// Putaran perbaikan 3, butir 5: galat DB saat memeriksa token -> 401 di /_auth dan /exchange (tidak diloloskan),
+// walau cookie sah.
+func TestKnownTokenDBErrorDenies(t *testing.T) {
+	h, f := newDev("gate_s")
+	f.knownErr = errors.New("db mati")
+	isDenied(t, do(h, "/_auth", testHost, "/x?t="+tokShape, "gate_s", goodSID))
+	isDenied(t, do(h, "/_auth", testHost, "/x?t="+tokShape, "", ""))
+	isDenied(t, do(h, "/exchange", testHost, "/x?t="+goodTok, "", ""))
+	isDenied(t, do(h, "/exchange", testHost, "/x?t="+goodTok, "gate_s", goodSID))
+	// Tanpa parameter berbentuk token, DB tidak disentuh dan request sah tetap lolos.
+	if w := do(h, "/_auth", testHost, "/x?t=123", "gate_s", goodSID); w.Code != 204 {
+		t.Fatalf("tanpa token berbentuk, harus 204: %d", w.Code)
 	}
 }

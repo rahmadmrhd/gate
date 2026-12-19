@@ -2,8 +2,10 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -361,27 +363,106 @@ func TestLastTOTPStep(t *testing.T) {
 	}
 }
 
-func TestLastListenPort(t *testing.T) {
+func TestListenPorts(t *testing.T) {
 	s := newStore(t)
 	ctx := context.Background()
-	if _, ok, err := s.LastListenPort(ctx, "a"); err != nil || ok {
-		t.Fatalf("belum ada: ok=%v err=%v", ok, err)
+	if ps, err := s.ListenPorts(ctx, "a"); err != nil || len(ps) != 0 {
+		t.Fatalf("belum ada: %v %v", ps, err)
 	}
-	if err := s.SetLastListenPort(ctx, "a", 4000); err != nil {
-		t.Fatal(err)
+	for _, p := range []int{4000, 4001, 4002} {
+		if err := s.AddListenPort(ctx, "a", p); err != nil {
+			t.Fatal(err)
+		}
 	}
-	// Tidak unik antar project, dan menimpa nilai lama.
-	if err := s.SetLastListenPort(ctx, "b", 4000); err != nil {
+	// Tidak unik antar project, dan tidak saling mengganggu.
+	if err := s.AddListenPort(ctx, "b", 4000); err != nil {
 		t.Fatalf("port sama untuk project lain harus boleh: %v", err)
 	}
-	if err := s.SetLastListenPort(ctx, "a", 4001); err != nil {
+	// Paling baru dulu; menambah ulang port lama memindahkannya ke depan tanpa duplikat.
+	if err := s.AddListenPort(ctx, "a", 4000); err != nil {
 		t.Fatal(err)
 	}
-	if p, ok, err := s.LastListenPort(ctx, "a"); err != nil || !ok || p != 4001 {
-		t.Fatalf("a: %d %v %v", p, ok, err)
+	if ps, _ := s.ListenPorts(ctx, "a"); fmt.Sprint(ps) != "[4000 4002 4001]" {
+		t.Fatalf("a: %v", ps)
 	}
-	if p, ok, _ := s.LastListenPort(ctx, "b"); !ok || p != 4000 {
-		t.Fatalf("b: %d %v", p, ok)
+	if ps, _ := s.ListenPorts(ctx, "b"); fmt.Sprint(ps) != "[4000]" {
+		t.Fatalf("b: %v", ps)
+	}
+}
+
+// Dibatasi MaxListenPorts: yang paling lama dilihat dibuang, project lain tidak terpengaruh.
+func TestListenPortsCapped(t *testing.T) {
+	s := newStore(t)
+	ctx := context.Background()
+	if err := s.AddListenPort(ctx, "other", 9000); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < MaxListenPorts+3; i++ {
+		if err := s.AddListenPort(ctx, "a", 4000+i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ps, err := s.ListenPorts(ctx, "a")
+	if err != nil || len(ps) != MaxListenPorts {
+		t.Fatalf("len=%d err=%v ps=%v", len(ps), err, ps)
+	}
+	if ps[0] != 4000+MaxListenPorts+2 || ps[len(ps)-1] != 4003 {
+		t.Fatalf("urutan/pembuangan salah: %v", ps)
+	}
+	if ps, _ := s.ListenPorts(ctx, "other"); len(ps) != 1 {
+		t.Fatalf("project lain terpengaruh: %v", ps)
+	}
+}
+
+// Migrasi: DB lama dengan tabel project_listen_ports (satu port per project) tetap terbaca dan tabel lama dibuang.
+func TestMigrateOldListenPortsTable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+	old, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`CREATE TABLE project_listen_ports (project TEXT NOT NULL PRIMARY KEY, port INTEGER NOT NULL)`,
+		`INSERT INTO project_listen_ports VALUES ('a', 4000), ('b', 5000)`,
+	} {
+		if _, err := old.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old.Close()
+
+	ctx := context.Background()
+	for i := 0; i < 2; i++ { // dua kali: migrasi idempoten
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantA := "[4000]"
+		if i == 1 {
+			wantA = "[4001 4000]" // hasil AddListenPort dari iterasi pertama bertahan; tidak tertimpa migrasi
+		}
+		if ps, _ := s.ListenPorts(ctx, "a"); fmt.Sprint(ps) != wantA {
+			t.Fatalf("open #%d a: %v", i, ps)
+		}
+		if ps, _ := s.ListenPorts(ctx, "b"); fmt.Sprint(ps) != "[5000]" {
+			t.Fatalf("open #%d b: %v", i, ps)
+		}
+		var n int
+		if err := s.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE name = 'project_listen_ports'`).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("tabel lama harus hilang: n=%d err=%v", n, err)
+		}
+		if err := s.AddListenPort(ctx, "a", 4001); err != nil {
+			t.Fatal(err)
+		}
+		s.Close()
+	}
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if ps, _ := s.ListenPorts(ctx, "a"); fmt.Sprint(ps) != "[4001 4000]" {
+		t.Fatalf("a: %v", ps)
 	}
 }
 

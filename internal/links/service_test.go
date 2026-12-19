@@ -337,20 +337,33 @@ func TestPortBlockedLaterDeniesExistingLink(t *testing.T) {
 // Butir 8: KnownToken mengenali token yang pernah diterbitkan walau sudah dicabut/terpakai, dan menolak yang lain.
 func TestKnownTokenAnyStatus(t *testing.T) {
 	svc, _ := newSvc(t)
-	if svc.KnownToken(ctx, "bukan-token") {
-		t.Fatal("token asing tidak boleh dikenal")
+	if ok, err := svc.KnownToken(ctx, "bukan-token"); err != nil || ok {
+		t.Fatalf("token asing tidak boleh dikenal: ok=%v err=%v", ok, err)
 	}
 	tok, l, err := svc.CreateShare(ctx, 3000, "x")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !svc.KnownToken(ctx, tok) {
-		t.Fatal("token aktif harus dikenal")
+	if ok, err := svc.KnownToken(ctx, tok); err != nil || !ok {
+		t.Fatalf("token aktif harus dikenal: ok=%v err=%v", ok, err)
 	}
 	if err := svc.Revoke(ctx, l.ID); err != nil {
 		t.Fatal(err)
 	}
-	if !svc.KnownToken(ctx, tok) {
-		t.Fatal("token dicabut tetap dikenal")
+	if ok, err := svc.KnownToken(ctx, tok); err != nil || !ok {
+		t.Fatalf("token dicabut tetap dikenal: ok=%v err=%v", ok, err)
+	}
+}
+
+// Putaran perbaikan 3, butir 5: galat database dikembalikan, bukan ditelan jadi "tidak dikenal".
+func TestKnownTokenReturnsDBError(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := New(st, nil, func(int) bool { return true }, time.Now)
+	st.Close()
+	if ok, err := svc.KnownToken(ctx, "apa-saja"); err == nil || ok {
+		t.Fatalf("galat DB harus dikembalikan: ok=%v err=%v", ok, err)
 	}
 }

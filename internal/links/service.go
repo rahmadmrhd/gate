@@ -121,10 +121,10 @@ func (s *Service) Authorize(ctx context.Context, port int, sessionID string) err
 }
 
 // KnownToken: tok adalah token Gate yang pernah diterbitkan (apa pun statusnya sekarang). Galat database
-// dianggap tidak dikenal (parameter diteruskan ke app, tanpa kredensial yang bocor).
-func (s *Service) KnownToken(ctx context.Context, tok string) bool {
-	ok, err := s.st.TokenKnown(ctx, token.Hash(tok))
-	return err == nil && ok
+// dikembalikan apa adanya: pemanggil TIDAK boleh menganggapnya "bukan token Gate" (itu meloloskan request
+// yang membawa token), melainkan menolak request.
+func (s *Service) KnownToken(ctx context.Context, tok string) (bool, error) {
+	return s.st.TokenKnown(ctx, token.Hash(tok))
 }
 
 // Revoke mencabut satu link.

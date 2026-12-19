@@ -75,14 +75,15 @@ type Status struct {
 	Note      string // catatan untuk pengguna, mis. "belum listen setelah 120 detik"
 }
 
-// PortStore penyimpan port tetap per project dan port listen terakhir yang sah (dipenuhi *store.Store).
+// PortStore penyimpan port tetap per project dan beberapa port listen sah terakhir (dipenuhi *store.Store).
 // SetPort harus mengembalikan store.ErrPortTaken bila port dipegang project lain.
-// Port listen terakhir tidak unik antar project (app boleh mengabaikan env PORT dan listen di port lain).
+// Port listen tidak unik antar project (app boleh mengabaikan env PORT dan listen di port lain).
+// ListenPorts mengembalikan yang paling baru dilihat dulu; AddListenPort membatasi jumlah yang diingat.
 type PortStore interface {
 	PortFor(ctx context.Context, project string) (int, bool, error)
 	SetPort(ctx context.Context, project string, port int) error
-	LastListenPort(ctx context.Context, project string) (int, bool, error)
-	SetLastListenPort(ctx context.Context, project string, port int) error
+	ListenPorts(ctx context.Context, project string) ([]int, error)
+	AddListenPort(ctx context.Context, project string, port int) error
 }
 
 // ScanFunc memindai listener (dipenuhi discover.Scan; diinjeksi supaya tes tidak memanggil ss).
@@ -101,7 +102,8 @@ type proc struct {
 	settleOnce         sync.Once     // settle log + tutup ujung baca hanya sekali (lihat finishLog)
 	gone               chan struct{} // ditutup saat pgid dinolkan (grup terbukti kosong)
 	goneOnce           sync.Once
-	lastListen         atomic.Int32 // port listen sah terakhir yang sudah dicatat ke store
+	notedMu            sync.Mutex
+	noted              map[int]bool // port listen sah yang sudah dicatat ke store (agar tidak menulis tiap poll)
 }
 
 func (p *proc) parentDone() bool {
@@ -148,17 +150,17 @@ func (p *proc) settleLog(d time.Duration) {
 	}
 }
 
-// finishLog dipanggil saat proc exited: menunggu sisa log sekali (paling lama logSettle) lalu menutup ujung
-// baca pipa. Panggilan berikutnya tidak menunggu lagi, jadi proses yang lepas grup (setsid) tapi masih
-// memegang stdout tidak membuat tiap poll status menunggu.
+// finishLog dipanggil saat proc exited: menunggu sisa log sekali (paling lama logSettle). Panggilan
+// berikutnya tidak menunggu lagi, jadi proses yang lepas grup (setsid) tapi masih memegang stdout tidak
+// membuat tiap poll status menunggu. Ujung baca pipa SENGAJA tidak ditutup di sini: menutupnya membuat
+// proses lepas itu mati kena SIGPIPE pada tulisan berikutnya. Goroutine penguras di Start terus menguras
+// (ke ring log) sampai semua penulis menutup pipa, atau sampai closeLog (Stop / Start ulang project).
 func (p *proc) finishLog() {
-	p.settleOnce.Do(func() {
-		p.settleLog(logSettle)
-		_ = p.logRd.Close()
-	})
+	p.settleOnce.Do(func() { p.settleLog(logSettle) })
 }
 
-// closeLog melepas ujung baca pipa (menghentikan goroutine pembaca walau ada penulis yang lepas dari grup).
+// closeLog melepas ujung baca pipa (menghentikan goroutine penguras walau ada penulis yang lepas dari grup).
+// Dipanggil hanya oleh Stop dan Start ulang, yaitu saat project memang dihentikan atau diganti prosesnya.
 func (p *proc) closeLog() {
 	p.settleLog(200 * time.Millisecond)
 	_ = p.logRd.Close()
@@ -228,32 +230,55 @@ func (r *Runner) allowed(port int) bool {
 }
 
 // PortsOf mengembalikan port yang pernah dipakai project untuk dibagikan, walau project sedang stopped:
-// port tetap tersimpan dan port listen terakhir yang sah (bisa berbeda bila app mengabaikan env PORT).
-// Urutan: port tetap dulu; tanpa duplikat. Kosong bila belum ada.
+// port tetap tersimpan dan beberapa port listen sah terakhir (bisa berbeda bila app mengabaikan env PORT).
+// Urutan: port tetap dulu, lalu port listen paling baru dulu; tanpa duplikat. Kosong bila belum ada.
+// Galat database dicatat (slog.Warn) dan bagian itu dilewati, bukan ditelan diam-diam.
 func (r *Runner) PortsOf(ctx context.Context, project string) []int {
 	var out []int
-	if port, ok, err := r.ports.PortFor(ctx, project); err == nil && ok {
-		out = append(out, port)
+	seen := map[int]bool{}
+	add := func(p int) {
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
 	}
-	if port, ok, err := r.ports.LastListenPort(ctx, project); err == nil && ok && (len(out) == 0 || out[0] != port) {
-		out = append(out, port)
+	if port, ok, err := r.ports.PortFor(ctx, project); err != nil {
+		slog.Warn("gagal membaca port tetap project", "project", project, "err", err)
+	} else if ok {
+		add(port)
+	}
+	ls, err := r.ports.ListenPorts(ctx, project)
+	if err != nil {
+		slog.Warn("gagal membaca port listen project", "project", project, "err", err)
+	}
+	for _, p := range ls {
+		add(p)
 	}
 	return out
 }
 
-// noteListen mencatat port listen sah (yang BEDA dari port tetap) ke store, hanya saat berubah (bukan tiap poll).
-// Nilai lama tidak dihapus saat app kembali memakai port tetap, supaya link di port lama tetap bisa dicabut.
+// noteListen mencatat port listen sah (yang BEDA dari port tetap) ke store, hanya saat belum tercatat oleh
+// proc ini (bukan tiap poll). Catatan lama tidak dihapus saat app kembali memakai port tetap, supaya link di
+// port lama tetap bisa dicabut; store sendiri membatasi jumlahnya per project.
 func (r *Runner) noteListen(project string, p *proc, port int) {
-	if port <= 0 || p.lastListen.Load() == int32(port) {
+	p.notedMu.Lock()
+	done := p.noted[port]
+	p.notedMu.Unlock()
+	if port <= 0 || done {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), listenStoreLimit)
 	defer cancel()
-	if err := r.ports.SetLastListenPort(ctx, project, port); err != nil {
-		slog.Warn("gagal mencatat port listen terakhir", "project", project, "port", port, "err", err)
+	if err := r.ports.AddListenPort(ctx, project, port); err != nil {
+		slog.Warn("gagal mencatat port listen", "project", project, "port", port, "err", err)
 		return
 	}
-	p.lastListen.Store(int32(port))
+	p.notedMu.Lock()
+	if p.noted == nil {
+		p.noted = map[int]bool{}
+	}
+	p.noted[port] = true
+	p.notedMu.Unlock()
 }
 
 // listeningPorts: semua port yang sedang listen di alamat mana pun.
@@ -488,7 +513,9 @@ func (r *Runner) statusOf(project string, p *proc, scan func() ([]discover.Liste
 		st.State, st.Port = StateRunning, p.port // sama dengan port tetap: tidak perlu dicatat
 	case len(valid) > 0:
 		st.State, st.Port = StateRunning, valid[0]
-		r.noteListen(project, p, valid[0]) // app mengabaikan env PORT: catat supaya "Cabut semua akses" tahu
+		for _, v := range valid { // app mengabaikan env PORT: catat semuanya supaya "Cabut semua akses" tahu
+			r.noteListen(project, p, v)
+		}
 	case blockedPort > 0:
 		st.State, st.Port = StateBlocked, blockedPort
 	default:

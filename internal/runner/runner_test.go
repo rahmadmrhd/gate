@@ -23,24 +23,39 @@ const (
 )
 
 type fakePorts struct {
-	mu     sync.Mutex
-	m      map[string]int
-	listen map[string]int // port listen terakhir
+	mu        sync.Mutex
+	m         map[string]int
+	listen    map[string][]int // port listen, paling baru dulu
+	listenErr error            // bila diisi, ListenPorts dan AddListenPort gagal dengan galat ini
 }
 
-func newFakePorts() *fakePorts { return &fakePorts{m: map[string]int{}, listen: map[string]int{}} }
+func newFakePorts() *fakePorts { return &fakePorts{m: map[string]int{}, listen: map[string][]int{}} }
 
-func (f *fakePorts) LastListenPort(_ context.Context, p string) (int, bool, error) {
+func (f *fakePorts) ListenPorts(_ context.Context, p string) ([]int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	v, ok := f.listen[p]
-	return v, ok, nil
+	if f.listenErr != nil {
+		return nil, f.listenErr
+	}
+	return append([]int(nil), f.listen[p]...), nil
 }
 
-func (f *fakePorts) SetLastListenPort(_ context.Context, p string, port int) error {
+func (f *fakePorts) AddListenPort(_ context.Context, p string, port int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.listen[p] = port
+	if f.listenErr != nil {
+		return f.listenErr
+	}
+	out := []int{port}
+	for _, v := range f.listen[p] {
+		if v != port {
+			out = append(out, v)
+		}
+	}
+	if len(out) > 8 {
+		out = out[:8]
+	}
+	f.listen[p] = out
 	return nil
 }
 

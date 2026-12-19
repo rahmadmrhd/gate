@@ -3,6 +3,7 @@ package web
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -15,7 +16,7 @@ import (
 type accessService interface {
 	Authorize(ctx context.Context, port int, sessionID string) error
 	Exchange(ctx context.Context, port int, tok string) (string, time.Time, error)
-	KnownToken(ctx context.Context, tok string) bool
+	KnownToken(ctx context.Context, tok string) (bool, error)
 }
 
 var _ accessService = (*links.Service)(nil)
@@ -57,7 +58,8 @@ func (h *devHost) auth(w http.ResponseWriter, r *http.Request) {
 	// URL yang membawa token Gate harus lewat @exchange walau cookie sudah valid;
 	// kalau tidak, token (kredensial) bisa terbawa ke aplikasi dev (Referer, log, dll). Hanya token yang
 	// dikenal tabel links yang dihitung; parameter `t` milik app diteruskan apa adanya.
-	if _, rawQuery, _ := strings.Cut(r.Header.Get("X-Original-URI"), "?"); h.hasGateToken(r.Context(), rawQuery) {
+	_, rawQuery, _ := strings.Cut(r.Header.Get("X-Original-URI"), "?")
+	if tok, _, err := h.gateToken(r.Context(), rawQuery); tok != "" || err != nil { // galat DB: tolak, jangan loloskan
 		deny(w)
 		return
 	}
@@ -69,10 +71,27 @@ func (h *devHost) auth(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// hasGateToken: ada parameter `t` yang merupakan token Gate (lihat isGateToken).
-func (h *devHost) hasGateToken(ctx context.Context, rawQuery string) bool {
-	tok, _ := splitToken(rawQuery, func(v string) bool { return h.isGateToken(ctx, v) })
-	return tok != ""
+// gateToken memilih token Gate dari parameter `t` (lihat splitToken). Galat database saat memeriksa
+// dikembalikan (bukan ditelan) supaya pemanggil menolak request, bukan meloloskannya.
+func (h *devHost) gateToken(ctx context.Context, rawQuery string) (tok, rest string, err error) {
+	n := 0
+	tok, rest = splitToken(rawQuery, func(v string) bool {
+		if !isTokenShape(v) || n >= maxTokenChecks || err != nil {
+			return false
+		}
+		n++
+		ok, e := h.svc.KnownToken(ctx, v)
+		if e != nil {
+			slog.Warn("gagal memeriksa token Gate", "err", e)
+			err = e
+			return false
+		}
+		return ok
+	})
+	if err != nil {
+		return "", "", err
+	}
+	return tok, rest, nil
 }
 
 // authorized: request membawa tepat satu cookie akses yang lolos Authorize untuk port itu.
@@ -91,8 +110,8 @@ func (h *devHost) exchange(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path, rawQuery, _ := strings.Cut(r.Header.Get("X-Original-URI"), "?")
-	tok, rest := splitToken(rawQuery, func(v string) bool { return h.isGateToken(r.Context(), v) })
-	if tok == "" || h.dupAccessCookie(r) {
+	tok, rest, err := h.gateToken(r.Context(), rawQuery)
+	if err != nil || tok == "" || h.dupAccessCookie(r) {
 		deny(w)
 		return
 	}
@@ -145,11 +164,10 @@ func isTokenShape(v string) bool {
 	return true
 }
 
-// isGateToken: v berbentuk token DAN hash-nya ada di tabel links (apa pun statusnya). Parameter `t` lain
-// (timestamp Vite, atau parameter app berpanjang 43 karakter) milik app dev dan diteruskan apa adanya.
-func (h *devHost) isGateToken(ctx context.Context, v string) bool {
-	return isTokenShape(v) && h.svc.KnownToken(ctx, v)
-}
+// maxTokenChecks: batas parameter `t` berbentuk token yang diperiksa ke DB per request. Selebihnya diabaikan
+// (dianggap parameter milik app dev), supaya satu URL berisi ratusan `t=` tidak memicu ratusan query.
+// Token Gate yang sah hanya satu; app dev tidak punya alasan memakai lebih dari beberapa `t` berbentuk token.
+const maxTokenChecks = 4
 
 // splitToken memilih parameter `t` pertama yang lolos isGate dan mengembalikan sisa query tanpa SEMUA
 // parameter `t`, urutan dan penulisan aslinya terjaga. tok kosong bila tidak ada token Gate.
@@ -177,7 +195,8 @@ func (h *devHost) dupAccessCookie(r *http.Request) bool {
 	n := 0
 	for _, line := range r.Header.Values("Cookie") {
 		for _, part := range strings.Split(line, ";") {
-			if name, _, _ := strings.Cut(strings.TrimSpace(part), "="); name == h.cfg.AccessCookie {
+			// Nama di-trim: `gate_s =x` dibaca server sebagai gate_s juga (net/http membuang spasi di nama).
+			if name, _, _ := strings.Cut(part, "="); strings.TrimSpace(name) == h.cfg.AccessCookie {
 				n++
 			}
 		}

@@ -60,9 +60,11 @@ CREATE TABLE IF NOT EXISTS project_ports (
 	project TEXT    NOT NULL UNIQUE,
 	port    INTEGER NOT NULL UNIQUE
 );
-CREATE TABLE IF NOT EXISTS project_listen_ports (
-	project TEXT    NOT NULL PRIMARY KEY,
-	port    INTEGER NOT NULL
+CREATE TABLE IF NOT EXISTS project_listen_history (
+	project TEXT    NOT NULL,
+	port    INTEGER NOT NULL,
+	seen    INTEGER NOT NULL, -- urutan per project (makin besar makin baru)
+	PRIMARY KEY (project, port)
 );
 CREATE TABLE IF NOT EXISTS custom_commands (
 	id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -97,7 +99,34 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("store: siapkan database: %w", err)
 		}
 	}
+	if err := migrateListenPorts(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: migrasi port listen: %w", err)
+	}
 	return &Store{db: db}, nil
+}
+
+// migrateListenPorts memindahkan tabel lama project_listen_ports (satu port per project) ke
+// project_listen_history (beberapa port per project), lalu membuang tabel lama. Idempoten:
+// tanpa tabel lama tidak melakukan apa-apa; gagal di tengah jalan membatalkan seluruh transaksi.
+func migrateListenPorts(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'project_listen_ports'`).Scan(&n); err != nil || n == 0 {
+		return err
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO project_listen_history (project, port, seen)
+		SELECT project, port, 1 FROM project_listen_ports`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DROP TABLE project_listen_ports`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // Close menutup database.
@@ -327,26 +356,50 @@ func (s *Store) SetPort(ctx context.Context, project string, port int) error {
 	return err
 }
 
-// LastListenPort mengembalikan port listen terakhir yang sah milik project (bisa berbeda dari port
-// tetap bila app mengabaikan env PORT), bila pernah tercatat.
-func (s *Store) LastListenPort(ctx context.Context, project string) (port int, ok bool, err error) {
-	err = s.db.QueryRowContext(ctx, `SELECT port FROM project_listen_ports WHERE project = ?`, project).Scan(&port)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, false, nil
-	}
+// MaxListenPorts batas port listen yang diingat per project; yang paling lama dilihat dibuang lebih dulu.
+const MaxListenPorts = 8
+
+// ListenPorts mengembalikan port listen sah yang pernah tercatat untuk project (bisa berbeda dari port
+// tetap bila app mengabaikan env PORT), paling baru dilihat dulu. Kosong bila belum ada.
+func (s *Store) ListenPorts(ctx context.Context, project string) ([]int, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT port FROM project_listen_history WHERE project = ? ORDER BY seen DESC`, project)
 	if err != nil {
-		return 0, false, err
+		return nil, err
 	}
-	return port, true, nil
+	defer rows.Close()
+	var out []int
+	for rows.Next() {
+		var p int
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, rows.Err()
 }
 
-// SetLastListenPort mencatat port listen terakhir yang sah milik project (menimpa nilai lama).
-// Tidak unik antar project: dua project boleh pernah memakai port yang sama.
-func (s *Store) SetLastListenPort(ctx context.Context, project string, port int) error {
-	_, err := s.db.ExecContext(ctx,
-		`INSERT INTO project_listen_ports (project, port) VALUES (?, ?)
-		 ON CONFLICT(project) DO UPDATE SET port = excluded.port`, project, port)
-	return err
+// AddListenPort mencatat port listen sah milik project sebagai yang terbaru, dan membuang yang paling
+// lama bila lebih dari MaxListenPorts. Tidak unik antar project: dua project boleh pernah memakai port yang sama.
+func (s *Store) AddListenPort(ctx context.Context, project string, port int) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx,
+		`INSERT INTO project_listen_history (project, port, seen)
+		 VALUES (?, ?, (SELECT COALESCE(MAX(seen), 0) + 1 FROM project_listen_history WHERE project = ?))
+		 ON CONFLICT(project, port) DO UPDATE SET seen = excluded.seen`, project, port, project); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM project_listen_history WHERE project = ? AND port NOT IN
+		 (SELECT port FROM project_listen_history WHERE project = ? ORDER BY seen DESC LIMIT ?)`,
+		project, project, MaxListenPorts); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // TokenKnown: hash token ada di tabel links, apa pun statusnya (dicabut, kedaluwarsa, terpakai).

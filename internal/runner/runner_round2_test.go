@@ -23,8 +23,8 @@ func TestPortsOfIncludesLastListenPortAfterStop(t *testing.T) {
 	if st := r.Status(ctx(), "p"); st.State != StateRunning || st.Port != other {
 		t.Fatalf("got %+v", st)
 	}
-	if got, ok, _ := fp.LastListenPort(ctx(), "p"); !ok || got != other {
-		t.Fatalf("port listen tidak dicatat: %d %v", got, ok)
+	if got, _ := fp.ListenPorts(ctx(), "p"); len(got) != 1 || got[0] != other {
+		t.Fatalf("port listen tidak dicatat: %v", got)
 	}
 	if err := r.Stop(ctx(), "p"); err != nil {
 		t.Fatal(err)
@@ -50,7 +50,7 @@ func TestPortsOfNoDuplicateWhenListenEqualsFixed(t *testing.T) {
 		t.Fatalf("PortsOf=%v", ps)
 	}
 	// Sudah pernah di port lain: tetap tercatat walau kini kembali ke port tetap.
-	fp.SetLastListenPort(ctx(), "p", fixed+5)
+	fp.AddListenPort(ctx(), "p", fixed+5)
 	if ps := r.PortsOf(ctx(), "p"); len(ps) != 2 || ps[1] != fixed+5 {
 		t.Fatalf("PortsOf=%v", ps)
 	}

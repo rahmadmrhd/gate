@@ -479,3 +479,27 @@ func TestStatusAllNoScanWhenAllExited(t *testing.T) {
 		t.Fatalf("all=%+v calls=%d", all, calls.Load())
 	}
 }
+
+// Putaran 13, G2: StatusAllWith memakai snapshot pemanggil dan tidak memindai sendiri.
+func TestStatusAllWithDoesNotScan(t *testing.T) {
+	var calls atomic.Int32
+	r, _, _ := newTest(t, 4)
+	r.scan = func(context.Context) ([]discover.Listener, error) { calls.Add(1); return nil, nil }
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30", ""); err != nil {
+		t.Fatal(err)
+	}
+	calls.Store(0)
+	pid := r.Status(ctx(), "p").PID
+	calls.Store(0)
+	all := r.StatusAllWith([]discover.Listener{{Port: tMin + 3, Addr: "127.0.0.1", PID: pid}}, nil)
+	if calls.Load() != 0 {
+		t.Fatalf("StatusAllWith tidak boleh memindai: %d", calls.Load())
+	}
+	if all["p"].State != StateRunning || all["p"].Port != tMin+3 {
+		t.Fatalf("status dari snapshot: %+v", all["p"])
+	}
+	// Galat pindai dari pemanggil -> starting + catatan.
+	if all := r.StatusAllWith(nil, errors.New("scan gagal")); all["p"].State != StateStarting || all["p"].Note == "" {
+		t.Fatalf("galat pindai: %+v", all["p"])
+	}
+}

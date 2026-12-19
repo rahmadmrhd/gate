@@ -502,3 +502,71 @@ func TestKnownTokenDBErrorDenies(t *testing.T) {
 		t.Fatalf("tanpa token berbentuk, harus 204: %d", w.Code)
 	}
 }
+
+// Putaran 13, G4: nama dan nilai parameter di-percent-decode seperti parser app dev. Token Gate yang disamarkan
+// (`%74=`, nilai ber-escape) tidak boleh lolos ke app dev, di /_auth maupun /exchange.
+func TestEncodedTokenParamsCannotSmuggleToApp(t *testing.T) {
+	h, f := newDev("gate_s")
+	encLast := tokShape[:42] + "%65" // "%65" = "e": mendecode ke tokShape
+	for _, q := range []string{
+		"%74=" + tokShape, "%54=" + tokShape, // %54 = "T" -> bukan t: lihat di bawah
+		"t=" + encLast, "%74=" + encLast, "a=1&%74=" + tokShape + "&b=2", "t=1&%74=" + tokShape,
+	} {
+		if strings.HasPrefix(q, "%54=") {
+			// "T" huruf besar bukan `t`: diteruskan ke app (204), bukan token Gate.
+			if w := do(h, "/_auth", testHost, "/?"+q, "gate_s", goodSID); w.Code != 204 {
+				t.Errorf("%s: harus diteruskan (%d)", q, w.Code)
+			}
+			continue
+		}
+		// /_auth: dengan cookie sah tetap 401 (harus lewat /exchange); tanpa cookie 401.
+		isDenied(t, do(h, "/_auth", testHost, "/?"+q, "gate_s", goodSID))
+		isDenied(t, do(h, "/_auth", testHost, "/?"+q, "", ""))
+	}
+	// /exchange: token goodTok yang disamarkan tetap ditukar dan SEMUA bentuk `t` hilang dari Location.
+	encGood := goodTok[:42] + "%" + strings.ToUpper(strings.TrimPrefix(fmtHex(goodTok[42]), "0x"))
+	for _, q := range []string{"%74=" + goodTok, "t=" + encGood, "%74=" + encGood, "x=1&%74=" + goodTok + "&t=zz"} {
+		for _, ck := range []struct{ n, v string }{{"", ""}, {"gate_s", goodSID}} {
+			w := do(h, "/exchange", testHost, "/p?"+q, ck.n, ck.v)
+			loc := w.Header().Get("Location")
+			if w.Code != 302 || strings.Contains(loc, "74=") || strings.Contains(loc, "t=") || strings.Contains(loc, goodTok) {
+				t.Errorf("%s (cookie %q): %d Location=%q", q, ck.n, w.Code, loc)
+			}
+		}
+	}
+	// Token tak dikenal yang disamarkan tetap parameter app (bukan token Gate): diteruskan.
+	unknown := strings.Repeat("Z", 42) + "%41"
+	if w := do(h, "/_auth", testHost, "/?%74="+unknown, "gate_s", goodSID); w.Code != 204 {
+		t.Errorf("token tak dikenal ber-escape harus diteruskan: %d", w.Code)
+	}
+	// Hitungan fail-closed memakai bentuk setelah decode: 5 `%74=` berbentuk token -> 401.
+	var q []string
+	for i := 0; i < 5; i++ {
+		q = append(q, "%74="+strings.Repeat(string(rune('A'+i)), 42)+"%41")
+	}
+	f.knownCalls = nil
+	isDenied(t, do(h, "/_auth", testHost, "/?"+strings.Join(q, "&"), "gate_s", goodSID))
+	isDenied(t, do(h, "/exchange", testHost, "/?"+strings.Join(q, "&")+"&t="+goodTok, "", ""))
+	if len(f.knownCalls) != 0 {
+		t.Errorf("fail-closed tak boleh query DB: %v", f.knownCalls)
+	}
+}
+
+func fmtHex(b byte) string {
+	return "0x" + strings.ToUpper(string("0123456789abcdef"[b>>4])+string("0123456789abcdef"[b&15]))
+}
+
+func TestSplitTokenDecodesNameAndValue(t *testing.T) {
+	isGate := func(v string) bool { return v == goodTok }
+	enc := goodTok[:42] + "%" + strings.TrimPrefix(fmtHex(goodTok[42]), "0x")
+	for _, q := range []string{"%74=" + goodTok, "t=" + enc, "%74=" + enc, "%74=" + goodTok + "&t=1"} {
+		tok, rest := splitToken("x=1&"+q+"&y=2", isGate)
+		if tok != goodTok || rest != "x=1&y=2" {
+			t.Errorf("%s: tok=%q rest=%q", q, tok, rest)
+		}
+	}
+	// %zz rusak di nama atau nilai: bukan `t` / bukan token; parameter lain utuh.
+	if tok, rest := splitToken("t%zz=1&t=%zz&y=2", isGate); tok != "" || rest != "t%zz=1&y=2" {
+		t.Errorf("tok=%q rest=%q", tok, rest)
+	}
+}

@@ -30,8 +30,10 @@ type fakeRunner struct {
 	ports   map[string]int // port tetap tersimpan (PortsOf)
 	listen  map[string]int // satu port listen tersimpan (PortsOf)
 	err     error
-	statusN int // jumlah panggilan Status
-	allN    int // jumlah panggilan StatusAll
+	statusN int                 // jumlah panggilan Status
+	allN    int                 // jumlah panggilan StatusAllWith
+	allLs   []discover.Listener // snapshot listener yang diteruskan ke StatusAllWith
+	allErr  error
 	history []string
 	live    chan string
 	cancels int
@@ -66,10 +68,11 @@ func (f *fakeRunner) Status(_ context.Context, p string) runner.Status {
 	}
 	return runner.Status{Project: p, State: runner.StateStopped}
 }
-func (f *fakeRunner) StatusAll(context.Context) map[string]runner.Status {
+func (f *fakeRunner) StatusAllWith(ls []discover.Listener, scanErr error) map[string]runner.Status {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.allN++
+	f.allLs, f.allErr = ls, scanErr
 	out := make(map[string]runner.Status, len(f.status))
 	for k, v := range f.status {
 		out[k] = v
@@ -1004,5 +1007,33 @@ func TestStoppedProjectSkipsNothingWhenScanFails(t *testing.T) {
 	w := e.json("GET", "/api/folders", "", c)
 	if !strings.Contains(w.Body.String(), `"ports":[3002,3010]`) || !strings.Contains(w.Body.String(), `"skippedPorts":[]`) {
 		t.Fatalf("scan gagal harus mempertahankan semua port: %s", w.Body)
+	}
+}
+
+// Putaran 13, G2: satu snapshot listener per request /api/folders dipakai untuk status, port yang dilewati,
+// dan baris manual (scan dipanggil tepat 1x dan hasilnya yang sama diteruskan ke runner).
+func TestFoldersUsesSingleListenerSnapshot(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	e.mkProject(t, "mati")
+	e.run.ports["mati"] = 3002
+	snap := []discover.Listener{{Port: 3002, Addr: "127.0.0.1", PID: 5, Project: "/x/lain"}, {Port: 3050, Addr: "127.0.0.1", PID: 6, Project: "/x/man"}}
+	var calls int
+	e.h = Gate(e.cfg, e.auth, e.svc, func(context.Context) ([]discover.Listener, error) {
+		calls++
+		return snap, nil
+	}, e.run, e.st)
+	w := e.json("GET", "/api/folders", "", c)
+	if w.Code != 200 {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if calls != 1 {
+		t.Fatalf("scan dipanggil %d kali per request, mau 1", calls)
+	}
+	if len(e.run.allLs) != 2 || e.run.allLs[0].Port != 3002 || e.run.allErr != nil {
+		t.Fatalf("snapshot yang sama harus diteruskan ke runner: %+v %v", e.run.allLs, e.run.allErr)
+	}
+	if !strings.Contains(w.Body.String(), `"by":"lain"`) || !strings.Contains(w.Body.String(), `"port":3050`) {
+		t.Fatalf("skipped dan baris manual harus dari snapshot yang sama: %s", w.Body)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -185,26 +186,40 @@ const maxTokenChecks = 4
 
 var errTooManyTokens = errors.New("terlalu banyak parameter t berbentuk token")
 
-// countTokenShaped menghitung parameter `t` berbentuk token di query mentah.
+// tParam: kv adalah parameter yang NAMA-nya `t` setelah di-percent-decode (`t` dan `%74` sama bagi parser app
+// dev), dan mengembalikan nilainya yang sudah di-decode. Nama atau nilai dengan escape rusak dibaca apa adanya
+// (nilai rusak tak mungkin berbentuk token).
+func tParam(kv string) (v string, ok bool) {
+	k, raw, _ := strings.Cut(kv, "=")
+	if dk, err := url.QueryUnescape(k); err != nil || dk != "t" {
+		return "", false
+	}
+	if dv, err := url.QueryUnescape(raw); err == nil {
+		return dv, true
+	}
+	return raw, true
+}
+
+// countTokenShaped menghitung parameter `t` berbentuk token (setelah decode) di query mentah.
 func countTokenShaped(rawQuery string) int {
 	n := 0
 	for _, kv := range strings.Split(rawQuery, "&") {
-		if k, v, _ := strings.Cut(kv, "="); k == "t" && isTokenShape(v) {
+		if v, ok := tParam(kv); ok && isTokenShape(v) {
 			n++
 		}
 	}
 	return n
 }
 
-// splitToken memilih parameter `t` pertama yang lolos isGate dan mengembalikan sisa query tanpa SEMUA
-// parameter `t`, urutan dan penulisan aslinya terjaga. tok kosong bila tidak ada token Gate.
+// splitToken memilih parameter `t` pertama (nama dan nilai di-decode) yang lolos isGate dan mengembalikan sisa query
+// tanpa SEMUA parameter yang nama-nya mendecode ke `t` (`t`, `%74`, ...), urutan dan penulisan aslinya terjaga. tok kosong bila tidak ada token Gate.
 func splitToken(rawQuery string, isGate func(string) bool) (tok, rest string) {
 	var keep []string
 	for _, kv := range strings.Split(rawQuery, "&") {
 		if kv == "" {
 			continue
 		}
-		if k, v, _ := strings.Cut(kv, "="); k == "t" {
+		if v, ok := tParam(kv); ok {
 			if tok == "" && isGate(v) {
 				tok = v
 			}

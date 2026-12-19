@@ -4,8 +4,20 @@
 const $ = (id) => document.getElementById(id);
 const POLL_MS = 3000;
 const MAX_LOG_LINES = 1000;
-const API_TIMEOUT_MS = 8000; // batas waktu tiap request API: GET yang menggantung akhirnya selesai (galat), bukan selamanya
-const REFRESH_WAIT_MS = API_TIMEOUT_MS + 2000; // batas menunggu refresh yang sedang jalan; > API_TIMEOUT_MS jadi promise lama pasti selesai
+// BEGIN timeouts (diuji lewat node di internal/web/ui_logic_test.go; jangan memakai DOM di blok ini)
+const API_TIMEOUT_MS = 8000; // batas waktu GET dan endpoint cepat: yang menggantung akhirnya selesai (galat), bukan selamanya
+// Stop dan Restart di server sah berjalan lebih lama dari 8 detik (Stop sampai ~9 dtk: SIGTERM 5 + SIGKILL 3 + 1;
+// Restart sampai ~19 dtk: Stop + batas Start 10). Batas UI harus di atas itu (tes membandingkannya dengan
+// runner.MaxStopDuration dan runner.MaxRestartDuration), kalau tidak aksi yang sukses tampak "tidak menjawab".
+const STOP_TIMEOUT_MS = 15000;
+const RESTART_TIMEOUT_MS = 30000;
+function actionTimeoutMs(action) {
+  if (action === 'stop') return STOP_TIMEOUT_MS;
+  if (action === 'restart') return RESTART_TIMEOUT_MS;
+  return API_TIMEOUT_MS;
+}
+// END timeouts
+const REFRESH_WAIT_MS = API_TIMEOUT_MS + 2000; // batas menunggu refresh yang sedang jalan; > timeout GET jadi promise lama pasti selesai (refresh hanya berisi GET)
 
 function setMsg(text) { $('msg').textContent = text || ''; }
 
@@ -14,18 +26,19 @@ function setMsg(text) { $('msg').textContent = text || ''; }
 let actionSeq = 0;
 function startAction() { setMsg(''); return ++actionSeq; }
 
-async function api(method, path, body) {
+async function api(method, path, body, timeoutMs = API_TIMEOUT_MS) {
   let res;
+  const timeoutMsg = () => new Error('server tidak menjawab (batas waktu ' + timeoutMs / 1000 + ' detik)');
   try {
     res = await fetch(path, {
       method,
       headers: { 'Content-Type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
       credentials: 'same-origin',
-      signal: AbortSignal.timeout(API_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs),
     });
   } catch (e) {
-    if (e && e.name === 'TimeoutError') throw new Error('server tidak menjawab (batas waktu ' + API_TIMEOUT_MS / 1000 + ' detik)');
+    if (e && e.name === 'TimeoutError') throw timeoutMsg();
     throw e;
   }
   let data = null;
@@ -34,7 +47,7 @@ async function api(method, path, body) {
   } catch (e) {
     // Hanya body kosong/bukan JSON yang ditelan. Batas waktu saat membaca body adalah galat (bukan "tanpa body"),
     // kalau tidak pemanggil menerima data=null seolah sukses.
-    if (e && e.name === 'TimeoutError') throw new Error('server tidak menjawab (batas waktu ' + API_TIMEOUT_MS / 1000 + ' detik)');
+    if (e && e.name === 'TimeoutError') throw timeoutMsg();
   }
   if (!res.ok) {
     const err = new Error((data && data.error) || 'terjadi kesalahan');
@@ -87,10 +100,14 @@ function revokePortsOf(port, ports, skipped) {
 // ---- daftar folder ----
 let folders = [];
 const chosen = {}; // nama folder -> id perintah yang dipilih (bertahan antar refresh)
+// BEGIN refresh-logic (diuji lewat node; jangan memakai DOM di blok ini)
 let refreshing = null; // promise refresh yang sedang jalan (dipakai ulang oleh pemanggil lain)
 
 function refresh() {
-  if (!refreshing) refreshing = doRefresh().finally(() => { refreshing = null; });
+  if (!refreshing) {
+    const p = doRefresh().finally(() => { if (refreshing === p) refreshing = null; }); // jangan menghapus refresh yang lebih baru
+    refreshing = p;
+  }
   return refreshing;
 }
 
@@ -99,11 +116,16 @@ const within = (p) => Promise.race([p, new Promise((resolve) => setTimeout(resol
 // Muat data yang pasti diambil SESUDAH pemanggil mengubah sesuatu: tunggu refresh yang sedang jalan (data-nya
 // bisa lebih lama dari perubahan), lalu refresh baru. Tanpa refresh yang sedang jalan hanya satu refresh.
 // Tidak pernah menolak (refresh menangkap galatnya) dan tidak menunggu lebih dari REFRESH_WAIT_MS per langkah.
+// Bila refresh lama masih menggantung setelah batas tunggu, ia dilepas supaya refresh berikutnya benar-benar baru.
 async function refreshFresh() {
   const cur = refreshing;
-  if (cur) await within(cur);
+  if (cur) {
+    await within(cur);
+    if (refreshing === cur) refreshing = null;
+  }
   await within(refresh());
 }
+// END refresh-logic
 
 async function doRefresh() {
   try {
@@ -218,7 +240,7 @@ function folderRow(f) {
 async function folderAction(name, action, body) {
   startAction();
   try {
-    await api('POST', '/api/folders/' + encodeURIComponent(name) + '/' + action, body);
+    await api('POST', '/api/folders/' + encodeURIComponent(name) + '/' + action, body, actionTimeoutMs(action));
   } catch (e) {
     if (e.status === 401) { showLogin(); return; }
     setMsg(e.message);

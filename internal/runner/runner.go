@@ -542,16 +542,26 @@ func (r *Runner) Status(ctx context.Context, project string) Status {
 // memindai sama sekali bila semuanya sudah exited). Project yang tak pernah dijalankan tidak ada di map;
 // pemanggil memakai zero Status (= stopped). Key = nama project.
 func (r *Runner) StatusAll(ctx context.Context) map[string]Status {
-	snap := r.snapshot()
 	var (
 		once sync.Once
 		ls   []discover.Listener
 		err  error
 	)
-	scan := func() ([]discover.Listener, error) {
+	return r.statusAll(func() ([]discover.Listener, error) {
 		once.Do(func() { ls, err = r.scan(ctx) })
 		return ls, err
-	}
+	})
+}
+
+// StatusAllWith seperti StatusAll tetapi memakai snapshot listener milik pemanggil (tanpa memindai lagi), supaya
+// status dan data lain dalam satu request berasal dari satu pindaian yang sama. scanErr diperlakukan sama
+// dengan galat pindai (project yang belum exited -> starting + catatan).
+func (r *Runner) StatusAllWith(ls []discover.Listener, scanErr error) map[string]Status {
+	return r.statusAll(func() ([]discover.Listener, error) { return ls, scanErr })
+}
+
+func (r *Runner) statusAll(scan func() ([]discover.Listener, error)) map[string]Status {
+	snap := r.snapshot()
 	out := make(map[string]Status, len(snap))
 	for name, p := range snap {
 		out[name] = r.statusOf(name, p, scan)
@@ -639,13 +649,21 @@ func (r *Runner) Stop(ctx context.Context, project string) error {
 	return nil
 }
 
+// MaxStopDuration dan MaxRestartDuration: batas atas lama Stop dan Restart di server (eskalasi SIGTERM -> SIGKILL
+// lalu, untuk Restart, ditambah batas Start). UI memakai batas waktu request yang lebih besar dari ini (tes di
+// internal/web membandingkan app.js dengan konstanta ini).
+const (
+	MaxStopDuration    = defaultStopGrace + killWait + time.Second
+	MaxRestartDuration = MaxStopDuration + restartStartLimit
+)
+
 // terminate: SIGTERM ke grup, lalu SIGKILL bila belum habis setelah stopGrace. Konteks pemanggil
 // (mis. tab ditutup) tidak boleh memotong eskalasi ini, jadi dilepas dari pembatalannya dan diberi batas sendiri.
 func (r *Runner) terminate(ctx context.Context, p *proc) error {
 	if p.finished() {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.stopGrace+killWait+time.Second)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.stopGrace+killWait+time.Second) // = MaxStopDuration bila stopGrace bawaan
 	defer cancel()
 	pg := int(p.pgid.Load())
 

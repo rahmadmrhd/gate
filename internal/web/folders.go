@@ -32,7 +32,7 @@ type projectRunner interface {
 	Stop(ctx context.Context, project string) error
 	Restart(ctx context.Context, project, dir string, argv []string, shell, commandID string) error
 	Status(ctx context.Context, project string) runner.Status
-	StatusAll(ctx context.Context) map[string]runner.Status
+	StatusAllWith(ls []discover.Listener, scanErr error) map[string]runner.Status
 	PortsOf(ctx context.Context, project string) []int
 	Subscribe(project string) (history []string, live <-chan string, cancel func())
 }
@@ -127,9 +127,9 @@ func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
 	out := []any{}
 	// Satu scan listener dipakai dua kali: melewati port riwayat project mati yang kini dipakai proses lain
 	// dan baris manual (setelah loop). Scan gagal -> tak ada yang dilewati (perilaku lama).
-	ls, err := g.scan(ctx)
-	if err != nil {
-		slog.Warn("scan listener", "err", err)
+	ls, scanErr := g.scan(ctx)
+	if scanErr != nil {
+		slog.Warn("scan listener", "err", scanErr)
 	}
 	inUse := map[int]string{}
 	for _, l := range ls {
@@ -145,7 +145,7 @@ func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
 			writeErr(w, http.StatusInternalServerError, "gagal membaca folder project")
 			return
 		}
-		all := g.runner.StatusAll(ctx) // satu kali scan untuk semua folder
+		all := g.runner.StatusAllWith(ls, scanErr) // snapshot listener yang sama dengan inUse dan baris manual
 		for _, p := range ps {
 			st, known := all[p.Name]
 			if !known { // runner tak mengenal project ini: berarti stopped

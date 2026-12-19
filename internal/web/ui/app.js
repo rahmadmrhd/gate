@@ -29,7 +29,13 @@ async function api(method, path, body) {
     throw e;
   }
   let data = null;
-  try { data = await res.json(); } catch (_) { /* tanpa body */ }
+  try {
+    data = await res.json();
+  } catch (e) {
+    // Hanya body kosong/bukan JSON yang ditelan. Batas waktu saat membaca body adalah galat (bukan "tanpa body"),
+    // kalau tidak pemanggil menerima data=null seolah sukses.
+    if (e && e.name === 'TimeoutError') throw new Error('server tidak menjawab (batas waktu ' + API_TIMEOUT_MS / 1000 + ' detik)');
+  }
   if (!res.ok) {
     const err = new Error((data && data.error) || 'terjadi kesalahan');
     err.status = res.status;
@@ -59,6 +65,25 @@ function showLogin() {
   $('login').hidden = false;
 }
 
+// BEGIN pure-skipped (diuji lewat node di internal/web/ui_logic_test.go; jangan memakai DOM di blok ini)
+// Port riwayat project berhenti yang dilewati karena kini dipakai proses lain (keputusan pemilik 2026-12-19).
+function skippedText(skipped) {
+  if (!skipped || skipped.length === 0) return '';
+  return skipped.map((s) => 'Port ' + s.port + ' dilewati (sedang dipakai ' + s.by + ')').join('; ');
+}
+function revokeConfirmText(ports, skipped) {
+  const head = ports.length ? 'Cabut semua akses ke port ' + ports.join(', ') + '?' : 'Tidak ada port yang bisa dicabut.';
+  const sk = skippedText(skipped);
+  return sk ? head + '\n' + sk + '. Cabut lewat barisnya sendiri bila perlu.' : head;
+}
+// Port yang dicabut: `ports` dari server. Cadangan [port] hanya bila server tak mengirim ports DAN tak ada port
+// yang dilewati (kalau semua dilewati, tidak ada yang boleh dicabut).
+function revokePortsOf(port, ports, skipped) {
+  if (ports && ports.length) return ports;
+  return (!skipped || skipped.length === 0) && port > 0 ? [port] : [];
+}
+// END pure-skipped
+
 // ---- daftar folder ----
 let folders = [];
 const chosen = {}; // nama folder -> id perintah yang dipilih (bertahan antar refresh)
@@ -83,6 +108,7 @@ async function refreshFresh() {
 async function doRefresh() {
   try {
     const [list, links] = await Promise.all([api('GET', '/api/folders'), api('GET', '/api/links')]);
+    if (!Array.isArray(list) || !Array.isArray(links)) throw new Error('respons server tidak valid');
     folders = list;
     $('login').hidden = true;
     $('app').hidden = false;
@@ -120,19 +146,19 @@ function externalRow(f) {
   const info = el('div', undefined, 'grow');
   info.append(el('strong', f.name), document.createTextNode(' '), el('span', 'manual', 'tag'),
     el('small', ':' + f.port + (f.cmd ? ' · ' + f.cmd : '')));
-  li.append(info, actionsFor(f.name, f.port, true, f.ports));
+  li.append(info, actionsFor(f.name, f.port, true, f.ports, f.skippedPorts));
   return li;
 }
 
 // Buka/Bagikan hanya saat project melayani (enabled); "Cabut semua akses" mencabut semua port di `ports`
 // (saat stopped/exited: port tetap DAN beberapa port listen sah terakhir; tetap per-port, bukan per-folder).
-function actionsFor(name, port, enabled, ports) {
+function actionsFor(name, port, enabled, ports, skipped) {
   const box = el('div', undefined, 'actions');
-  const revokePorts = ports && ports.length ? ports : (port > 0 ? [port] : []);
+  const revokePorts = revokePortsOf(port, ports, skipped);
   box.append(
     button('Buka', () => openProject(port), undefined, !enabled),
     button('Bagikan', () => openShare(name, port), undefined, !enabled),
-    button('Cabut semua akses', () => revokeAll(revokePorts), 'danger', revokePorts.length === 0),
+    button('Cabut semua akses', () => revokeAll(revokePorts, skipped), 'danger', revokePorts.length === 0),
   );
   return box;
 }
@@ -182,8 +208,10 @@ function folderRow(f) {
     button('Perintah custom', () => openCustom(f.name)),
   );
   li.append(box);
-  const share = actionsFor(f.name, f.port, f.state === 'running', f.ports);
+  const share = actionsFor(f.name, f.port, f.state === 'running', f.ports, f.skippedPorts);
   li.append(share);
+  const sk = skippedText(f.skippedPorts);
+  if (sk) li.append(el('small', sk + '.', 'skipped'));
   return li;
 }
 
@@ -234,18 +262,19 @@ async function revokeLink(id) {
   try { await api('DELETE', '/api/links/' + id); await refreshFresh(); } catch (e) { setMsg(e.message); }
 }
 
-async function revokeAll(ports) {
-  if (!confirm('Cabut semua akses ke port ' + ports.join(', ') + '?')) return;
+async function revokeAll(ports, skipped) {
+  if (!confirm(revokeConfirmText(ports, skipped))) return;
   const seq = startAction();
   // Lanjutkan semua port walau ada yang gagal, lalu laporkan mana yang berhasil dan mana yang gagal.
   const res = await Promise.allSettled(ports.map((port) => api('POST', '/api/ports/' + port + '/revoke-all', {})));
   const okPorts = ports.filter((_, i) => res[i].status === 'fulfilled');
   const failed = ports.map((port, i) => ({ port, r: res[i] })).filter((x) => x.r.status === 'rejected');
   if (failed.some((x) => x.r.reason && x.r.reason.status === 401)) { showLogin(); return; }
-  const msg = failed.length
+  const skippedMsg = skippedText(skipped);
+  const msg = (failed.length
     ? 'Gagal mencabut port ' + failed.map((x) => x.port + ' (' + ((x.r.reason && x.r.reason.message) || 'galat') + ')').join(', ') +
       (okPorts.length ? '; berhasil: ' + okPorts.join(', ') : '') + '.'
-    : 'Akses ke port ' + okPorts.join(', ') + ' dicabut.';
+    : 'Akses ke port ' + okPorts.join(', ') + ' dicabut.') + (skippedMsg ? ' ' + skippedMsg + '.' : '');
   setMsg(msg); // tampil segera (tidak menunggu refresh yang bisa menggantung)
   // Refresh yang sedang jalan bisa menimpa pesan dengan galat poll atau memuat data sebelum pencabutan:
   // tunggu yang berjalan, refresh baru, lalu tulis ulang pesannya (kecuali pemilik sudah memulai aksi lain).
@@ -267,8 +296,10 @@ function openShare(name, port) {
 }
 
 $('share-create').addEventListener('click', async () => {
+  startAction();
   try {
     const res = await api('POST', '/api/links', { port: sharePort, label: $('share-label').value });
+    if (!res || !res.url) throw new Error('respons server tidak valid');
     $('share-url').value = res.url;
     $('share-result').hidden = false;
     $('share-create').hidden = true;

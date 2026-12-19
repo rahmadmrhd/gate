@@ -10,12 +10,14 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	iofs "io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -109,8 +111,6 @@ func totpSetup(out io.Writer) error {
 	return nil
 }
 
-// serve merangkai config, store, link, dan auth, lalu melayani satu http.Server
-// yang memilih handler berdasarkan X-Forwarded-Host.
 // revokeAllCmd: `gate revoke-all -config PATH` mencabut semua link dan sesi (dipakai saat upgrade nama cookie
 // akses). Jalankan saat gate berhenti; database SQLite dibuka hanya untuk perintah ini.
 func revokeAllCmd(args []string, out io.Writer) error {
@@ -129,20 +129,39 @@ func revokeAllCmd(args []string, out io.Writer) error {
 	return revokeAll(cfg.DBPath, time.Now(), out)
 }
 
+// revokeAll mencabut semua link di database yang SUDAH ADA (tidak pernah membuat database kosong: path salah
+// harus galat, bukan diam-diam "berhasil"), lalu mencetak path absolut yang dipakai dan jumlah yang terdampak.
 func revokeAll(dbPath string, now time.Time, out io.Writer) error {
-	st, err := store.Open(dbPath)
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return err
+	}
+	if _, err := os.Stat(abs); err != nil {
+		if errors.Is(err, iofs.ErrNotExist) {
+			return fmt.Errorf("database tidak ditemukan: %s (periksa db_path di config; tidak ada yang dicabut)", abs)
+		}
+		return err
+	}
+	st, err := store.Open(abs)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	n, err := st.RevokeAllLinks(context.Background(), now)
+	ctx := context.Background()
+	sessions, err := st.ActiveSessions(ctx, now)
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(out, "%d link dicabut; semua sesi akses tak berlaku lagi\n", n)
+	links, err := st.RevokeAllLinks(ctx, now)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "database: %s\n%d link dicabut, %d sesi aktif tak berlaku lagi\n", abs, links, sessions)
 	return nil
 }
 
+// serve merangkai config, store, link, dan auth, lalu melayani satu http.Server
+// yang memilih handler berdasarkan X-Forwarded-Host.
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "path file config JSON")

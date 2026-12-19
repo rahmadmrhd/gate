@@ -59,16 +59,24 @@ type commandJSON struct {
 }
 
 type folderJSON struct {
-	Name      string        `json:"name"`
-	State     runner.State  `json:"state"`
-	Port      int           `json:"port"`
-	Ports     []int         `json:"ports"` // port yang dicabut "Cabut semua akses" (stopped/exited: port tetap + beberapa port listen sah terakhir)
-	PID       int           `json:"pid"`
-	Note      string        `json:"note"`
-	ExitErr   string        `json:"exitErr"`
-	CommandID string        `json:"commandId"` // perintah yang sedang/terakhir jalan; kosong bila stopped
-	Commands  []commandJSON `json:"commands"`
-	External  bool          `json:"external"`
+	Name  string       `json:"name"`
+	State runner.State `json:"state"`
+	Port  int          `json:"port"`
+	Ports []int        `json:"ports"` // port yang dicabut "Cabut semua akses" (stopped/exited: port tetap + riwayat port listen sah, TANPA port yang kini dipakai proses lain)
+	// SkippedPorts: port tetap/riwayat project stopped/exited yang dilewati karena kini listen oleh proses di
+	// luar project ini (keputusan pemilik 2026-12-19); UI menyebutnya supaya jelas apa yang tidak dicabut.
+	SkippedPorts []skippedJSON `json:"skippedPorts"`
+	PID          int           `json:"pid"`
+	Note         string        `json:"note"`
+	ExitErr      string        `json:"exitErr"`
+	CommandID    string        `json:"commandId"` // perintah yang sedang/terakhir jalan; kosong bila stopped
+	Commands     []commandJSON `json:"commands"`
+	External     bool          `json:"external"`
+}
+
+type skippedJSON struct {
+	Port int    `json:"port"`
+	By   string `json:"by"` // nama folder proses yang kini memakai port itu
 }
 
 type externalJSON struct {
@@ -117,6 +125,18 @@ func (g *gate) commands(ctx context.Context, p projects.Project) ([]commandJSON,
 func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
 	ctx := r.Context()
 	out := []any{}
+	// Satu scan listener dipakai dua kali: melewati port riwayat project mati yang kini dipakai proses lain
+	// dan baris manual (setelah loop). Scan gagal -> tak ada yang dilewati (perilaku lama).
+	ls, err := g.scan(ctx)
+	if err != nil {
+		slog.Warn("scan listener", "err", err)
+	}
+	inUse := map[int]string{}
+	for _, l := range ls {
+		if _, dup := inUse[l.Port]; !dup {
+			inUse[l.Port] = discover.DisplayName(l.Project)
+		}
+	}
 	owned := map[int]bool{} // port milik folder yang sedang running/blocked (Status.Port saja; port kedua tampil sebagai baris manual)
 	if g.cfg.ProjectsRoot != "" {
 		ps, err := projects.Scan(g.cfg.ProjectsRoot, g.cfg.ExcludeDirs)
@@ -139,26 +159,32 @@ func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
 			if (st.State == runner.StateRunning || st.State == runner.StateBlocked) && st.Port > 0 {
 				owned[st.Port] = true
 			}
-			port, ports := st.Port, []int{}
+			port, ports, skipped := st.Port, []int{}, []skippedJSON{}
 			if st.Port > 0 {
 				ports = append(ports, st.Port)
 			}
 			if st.State == runner.StateStopped || st.State == runner.StateExited {
 				// Port tetap DAN beberapa port listen sah terakhir tersimpan walau project mati (app boleh mengabaikan
-				// env PORT, dan link dibuat untuk port listen itu), supaya "Cabut semua akses" tetap tepat.
+				// env PORT, dan link dibuat untuk port listen itu), supaya "Cabut semua akses" tetap tepat. Project
+				// mati tidak punya listener, jadi port yang kini listen dipakai proses LAIN (project lain atau
+				// manual): dilewati agar pencabutan tidak memutus akses ke sana; pemilik bisa mencabutnya lewat
+				// barisnya sendiri.
 				if saved := g.runner.PortsOf(ctx, p.Name); len(saved) > 0 {
-					port, ports = saved[0], saved
+					port, ports = saved[0], []int{}
+					for _, sp := range saved {
+						if by, used := inUse[sp]; used {
+							skipped = append(skipped, skippedJSON{Port: sp, By: by})
+						} else {
+							ports = append(ports, sp)
+						}
+					}
 				}
 			}
 			out = append(out, folderJSON{
-				Name: p.Name, State: st.State, Port: port, Ports: ports, PID: st.PID,
+				Name: p.Name, State: st.State, Port: port, Ports: ports, SkippedPorts: skipped, PID: st.PID,
 				Note: st.Note, ExitErr: st.ExitErr, CommandID: st.CommandID, Commands: cmds,
 			})
 		}
-	}
-	ls, err := g.scan(ctx)
-	if err != nil {
-		slog.Warn("scan listener", "err", err)
 	}
 	for _, l := range discover.Eligible(ls, g.cfg.PortAllowed) {
 		if !owned[l.Port] {

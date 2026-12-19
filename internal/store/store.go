@@ -309,6 +309,15 @@ func (s *Store) RevokeByPort(ctx context.Context, port int, now time.Time) error
 	return err
 }
 
+// ActiveSessions menghitung sesi yang kini masih berlaku (belum kedaluwarsa, link belum dicabut/kedaluwarsa).
+func (s *Store) ActiveSessions(ctx context.Context, now time.Time) (int64, error) {
+	var n int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sessions s JOIN links l ON l.id = s.link_id
+		 WHERE s.expires_at > ? AND l.revoked_at IS NULL AND l.expires_at > ?`, unix(now), unix(now)).Scan(&n)
+	return n, err
+}
+
 // RevokeAllLinks mencabut semua link (share dan owner) di semua port; sesi turunannya ikut tak valid
 // (LinkBySession mensyaratkan link belum dicabut). Mengembalikan jumlah link yang baru dicabut.
 func (s *Store) RevokeAllLinks(ctx context.Context, now time.Time) (int64, error) {

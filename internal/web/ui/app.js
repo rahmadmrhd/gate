@@ -216,11 +216,13 @@ async function revokeAll(ports) {
   const okPorts = ports.filter((_, i) => res[i].status === 'fulfilled');
   const failed = ports.map((port, i) => ({ port, r: res[i] })).filter((x) => x.r.status === 'rejected');
   if (failed.some((x) => x.r.reason && x.r.reason.status === 401)) { showLogin(); return; }
+  await refresh(); // dulu refresh, baru pesan: supaya pesan tidak tertimpa
   if (failed.length) {
     setMsg('Gagal mencabut port ' + failed.map((x) => x.port + ' (' + ((x.r.reason && x.r.reason.message) || 'galat') + ')').join(', ') +
       (okPorts.length ? '; berhasil: ' + okPorts.join(', ') : '') + '.');
+  } else {
+    setMsg('Akses ke port ' + okPorts.join(', ') + ' dicabut.');
   }
-  await refresh();
 }
 
 // ---- dialog bagikan ----

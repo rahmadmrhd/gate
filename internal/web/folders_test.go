@@ -885,13 +885,13 @@ func TestRunnerClosedIs503(t *testing.T) {
 	}
 }
 
-// Putaran 5 D: semua listener loopback milik grup project ditandai owned, jadi tidak muncul lagi sebagai
-// baris "manual" ganda (bukan hanya Status.Port).
-func TestExternalRowsHideAllGroupListeners(t *testing.T) {
+// Putaran 6 (I1): port KEDUA milik project yang running tetap tampil sebagai baris yang bisa dibuka/dibagikan
+// (baris manual dengan ports=[port] sendiri), bukan disembunyikan; port utamanya tidak muncul ganda.
+func TestSecondPortOfRunningProjectShownAsOpenableRow(t *testing.T) {
 	e := newGate(t)
 	c := e.login(t)
 	e.mkProject(t, "app")
-	e.run.status["app"] = runner.Status{Project: "app", State: runner.StateRunning, Port: 3001, Listen: []int{3001, 3050}}
+	e.run.status["app"] = runner.Status{Project: "app", State: runner.StateRunning, Port: 3001}
 	e.scan = []discover.Listener{
 		{Port: 3001, Addr: "127.0.0.1", PID: 1, Project: "/x/app"},
 		{Port: 3050, Addr: "127.0.0.1", PID: 1, Project: "/x/app"},
@@ -901,18 +901,24 @@ func TestExternalRowsHideAllGroupListeners(t *testing.T) {
 	var got []struct {
 		Name     string `json:"name"`
 		Port     int    `json:"port"`
+		Ports    []int  `json:"ports"`
 		External bool   `json:"external"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	var ext []int
+	ext := map[int][]int{}
 	for _, f := range got {
 		if f.External {
-			ext = append(ext, f.Port)
+			ext[f.Port] = f.Ports
 		}
 	}
-	if len(ext) != 1 || ext[0] != 3060 {
-		t.Fatalf("baris manual harus hanya 3060, dapat %v (%s)", ext, w.Body)
+	if _, dup := ext[3001]; dup {
+		t.Fatalf("port utama 3001 tidak boleh muncul ganda sebagai manual: %s", w.Body)
+	}
+	for _, p := range []int{3050, 3060} {
+		if ps := ext[p]; len(ps) != 1 || ps[0] != p {
+			t.Fatalf("port %d harus tampil sebagai baris manual yang bisa dibuka/dibagikan dengan ports=[%d]: %v (%s)", p, p, ps, w.Body)
+		}
 	}
 }

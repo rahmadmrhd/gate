@@ -73,7 +73,6 @@ type Status struct {
 	PID       int
 	Command   string
 	CommandID string // id perintah yang dijalankan; tetap terisi setelah exited, kosong bila stopped
-	Listen    []int  // semua port loopback sah yang sedang listen milik grup proses (termasuk Port bila running)
 	ExitErr   string // terisi bila proses induk selesai dengan galat
 	Note      string // catatan untuk pengguna, mis. "belum listen setelah 120 detik"
 }
@@ -272,13 +271,28 @@ func (r *Runner) PortsOf(ctx context.Context, project string) []int {
 // jatuh tempo (baru terlihat, atau sudah listenRefresh sejak dicatat); saat itu SEMUA port yang masih
 // listen dicatat ulang, jadi port utama tidak tergeser port lain yang datang-pergi. Gagal menulis ke DB
 // menunda percobaan ulang listenRetry (DB macet tidak memperlambat tiap poll) dan membatalkan sisa batch.
+// Entri `noted` port yang tidak listen pada poll ini dibuang, jadi port yang tergeser lalu kembali dicatat segera.
 // Catatan lama tidak dihapus saat app kembali memakai port tetap, supaya link di port lama tetap bisa dicabut.
 func (r *Runner) noteListens(project string, p *proc, ports []int) {
-	if len(ports) == 0 {
-		return
-	}
 	now := r.now()
 	p.notedMu.Lock()
+	// Buang entri port yang tidak listen pada poll ini: port yang tergeser dari riwayat lalu kembali listen
+	// harus dicatat ulang SEGERA, bukan menunggu jatuh tempo lama.
+	if len(p.noted) > 0 {
+		cur := make(map[int]bool, len(ports))
+		for _, port := range ports {
+			cur[port] = true
+		}
+		for port := range p.noted {
+			if !cur[port] {
+				delete(p.noted, port)
+			}
+		}
+	}
+	if len(ports) == 0 {
+		p.notedMu.Unlock()
+		return
+	}
 	due := false
 	for _, port := range ports {
 		if next, ok := p.noted[port]; !ok || !now.Before(next) {
@@ -402,6 +416,17 @@ func (r *Runner) Start(ctx context.Context, project, dir string, argv []string, 
 		return err
 	}
 
+	// Lepas penguras proses lama LEBIH DULU, sebelum proses baru lahir (proses lama pasti sudah finished di
+	// sini: kalau belum, ErrAlreadyRunning di atas). closeLog menunggu penguras selesai dan mem-flush sisa baris
+	// tanpa newline, jadi log lama tidak bercampur dengan keluaran baru; jeda menunggunya (sampai ~1,2 detik
+	// bila ada penulis lepas yang masih memegang pipa) terjadi sebelum ada proses baru yang bisa terlewat Stop.
+	r.mu.Lock()
+	old := r.procs[project]
+	r.mu.Unlock()
+	if old != nil {
+		old.closeLog()
+	}
+
 	var cmd *exec.Cmd
 	command := shell
 	if shell != "" {
@@ -427,15 +452,6 @@ func (r *Runner) Start(ctx context.Context, project, dir string, argv []string, 
 		return fmt.Errorf("jalankan %q: %w", command, err)
 	}
 	pw.Close() // yang tersisa hanya salinan di proses anak
-
-	// Lepas penguras proses lama LEBIH DULU (menunggu ia selesai dan mem-flush sisa baris tanpa newline),
-	// supaya baris log proses lama tidak bercampur dengan keluaran proses baru di buffer yang sama.
-	r.mu.Lock()
-	old := r.procs[project]
-	r.mu.Unlock()
-	if old != nil {
-		old.closeLog()
-	}
 
 	p := &proc{
 		command: command, commandID: commandID, pid: cmd.Process.Pid, port: port,
@@ -548,17 +564,11 @@ func (r *Runner) statusOf(project string, p *proc, scan func() ([]discover.Liste
 	}
 	// Port sah selain port tetap dicatat walau port tetap juga listen (app bisa listen di dua port),
 	// supaya "Cabut semua akses" tahu semuanya. Port yang ditampilkan dicatat paling akhir.
-	if len(valid) > 0 {
-		noted := valid
-		if !ownPort {
-			noted = append(append([]int(nil), valid[1:]...), valid[0])
-		}
-		r.noteListens(project, p, noted)
+	noted := valid
+	if !ownPort && len(valid) > 0 {
+		noted = append(append([]int(nil), valid[1:]...), valid[0])
 	}
-	if ownPort {
-		st.Listen = append(st.Listen, p.port)
-	}
-	st.Listen = append(st.Listen, valid...)
+	r.noteListens(project, p, noted) // juga saat kosong: membersihkan entri port yang sudah tidak listen
 	switch {
 	case ownPort: // utamakan port yang kita minta
 		st.State, st.Port = StateRunning, p.port
@@ -585,12 +595,14 @@ func (r *Runner) Stop(ctx context.Context, project string) error {
 	if err := r.terminate(ctx, p); err != nil {
 		return err
 	}
+	// closeLog SEBELUM menghapus entri: Start yang datang sesudah Stop masih melihat proc ini dan ikut
+	// menunggu penguranya selesai, jadi keluaran proses baru tidak bercampur dengan sisa baris proses lama.
+	p.closeLog()
 	r.mu.Lock()
 	if r.procs[project] == p {
 		delete(r.procs, project)
 	}
 	r.mu.Unlock()
-	p.closeLog()
 	return nil
 }
 

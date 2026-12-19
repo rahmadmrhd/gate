@@ -3,6 +3,8 @@ package runner
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -221,5 +223,98 @@ func TestRestartDoesNotMixPartialLineWithNewOutput(t *testing.T) {
 	}
 	if _, ok := hasLine(r.Log("p"), func(s string) bool { return s == "partial" }); !ok {
 		t.Fatalf("sisa baris lama harus di-flush sebagai baris sendiri: %v", r.Log("p"))
+	}
+}
+
+// Putaran 6 M1: port X tergeser dari riwayat (8 port lain) lalu kembali listen: dicatat ulang SEGERA
+// (entri `noted` dibuang saat X tidak listen), tanpa menunggu listenRefresh.
+func TestDisplacedPortRecordedAgainWhenItReturns(t *testing.T) {
+	r, fs, fp := newTest(t, 4)
+	clock := time.Now()
+	r.now = func() time.Time { return clock }
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30", ""); err != nil {
+		t.Fatal(err)
+	}
+	pid := r.Status(ctx(), "p").PID
+	lo := func(port int) discover.Listener { return discover.Listener{Port: port, Addr: "127.0.0.1", PID: pid} }
+	x := tMin + 40
+	fs.set(lo(x))
+	r.Status(ctx(), "p")
+	fs.set() // tidak ada yang listen: jalur ports kosong ikut membersihkan entri
+	r.Status(ctx(), "p")
+	for i := 1; i <= 8; i++ {
+		clock = clock.Add(time.Second)
+		fs.set(lo(tMin + 41 + i))
+		r.Status(ctx(), "p")
+	}
+	for _, v := range fp.listen["p"] {
+		if v == x {
+			t.Fatalf("setup: X seharusnya sudah tergeser: %v", fp.listen["p"])
+		}
+	}
+	clock = clock.Add(time.Second) // jauh di bawah listenRefresh
+	fs.set(lo(x))
+	r.Status(ctx(), "p")
+	if ps := r.PortsOf(ctx(), "p"); len(ps) < 2 || ps[1] != x {
+		t.Fatalf("X harus dicatat ulang segera dan jadi yang terbaru: %v", ps)
+	}
+}
+
+// Putaran 6 M2: proses baru lahir SESUDAH penguras lama dilepas. Saat Stop datang 80 ms setelah Start ulang
+// dimulai (penguras lama masih ditunggu), proses baru belum ada, dan sesudah Start selesai proses yang
+// terdaftar adalah proses yang benar-benar hidup (tidak ada proses tak terlacak).
+func TestRestartSpawnsNewProcessAfterOldLogReleased(t *testing.T) {
+	r, _, _ := newTest(t, 4)
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, `setsid sleep 30 & echo child=$!; exit 0`, ""); err != nil {
+		t.Fatal(err)
+	}
+	child := childPID(t, r, "p")
+	defer syscall.Kill(child, syscall.SIGKILL)
+	waitFor(t, "exited", func() bool { return r.Status(ctx(), "p").State == StateExited })
+
+	marker := filepath.Join(t.TempDir(), "marker")
+	done := make(chan error, 1)
+	go func() {
+		done <- r.Start(ctx(), "p", t.TempDir(), nil, "echo $$ > "+marker+"; sleep 30", "")
+	}()
+	time.Sleep(80 * time.Millisecond)
+	if _, err := os.Stat(marker); err == nil {
+		t.Fatal("proses baru sudah lahir sebelum penguras lama dilepas")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "marker", func() bool { _, err := os.Stat(marker); return err == nil })
+	b, _ := os.ReadFile(marker)
+	st := r.Status(ctx(), "p")
+	if fmt.Sprint(st.PID) != strings.TrimSpace(string(b)) || st.State == StateExited || st.State == StateStopped {
+		t.Fatalf("proses terdaftar harus proses yang hidup: status=%+v marker=%q", st, b)
+	}
+}
+
+// Putaran 6 M3: Stop menutup penguras SEBELUM menghapus entri, sehingga Start 60 ms sesudah Stop mulai
+// (penguras lama masih ditunggu) tidak menghasilkan baris tercampur.
+func TestStartRightAfterStopDoesNotMixLog(t *testing.T) {
+	r, _, _ := newTest(t, 4)
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, `setsid sleep 30 & echo child=$!; printf partial; exit 0`, ""); err != nil {
+		t.Fatal(err)
+	}
+	child := childPID(t, r, "p")
+	defer syscall.Kill(child, syscall.SIGKILL)
+	waitFor(t, "exited", func() bool { return r.Status(ctx(), "p").State == StateExited })
+
+	stopped := make(chan struct{})
+	go func() { _ = r.Stop(ctx(), "p"); close(stopped) }()
+	time.Sleep(60 * time.Millisecond)
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, "echo new; sleep 30", ""); err != nil {
+		t.Fatal(err)
+	}
+	<-stopped
+	waitFor(t, "baris baru", func() bool {
+		_, ok := hasLine(r.Log("p"), func(s string) bool { return s == "new" || s == "partialnew" })
+		return ok
+	})
+	if _, bad := hasLine(r.Log("p"), func(s string) bool { return s == "partialnew" }); bad {
+		t.Fatalf("baris log bercampur: %v", r.Log("p"))
 	}
 }

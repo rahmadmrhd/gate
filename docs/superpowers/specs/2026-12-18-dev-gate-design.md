@@ -121,7 +121,9 @@ Tugasnya:
   port di nama host.
 - Setiap request (termasuk upgrade websocket) diperiksa: sesi ada, belum kedaluwarsa, link belum
   dicabut, dan folder kerja proses yang kini listen di port itu sama dengan `links.project`. Bila
-  berbeda (port dipakai project lain) atau proses tidak terbaca, akses ditolak dengan 401 polos. Mencabut link menandai `revoked_at`, dan sesi turunannya langsung tidak valid.
+  berbeda (port dipakai project lain) atau proses tidak terbaca, akses ditolak dengan 401 polos. Mencabut link menandai `revoked_at`, dan sesi turunannya langsung tidak valid. **Batasan yang didokumentasikan (keputusan
+  pemilik 2026-12-19):** websocket yang SUDAH terbuka saat link dicabut tetap hidup sampai ditutup klien (auth
+  hanya diperiksa saat upgrade); sambungan baru ditolak.
 - Klik "Buka" oleh pemilik membuat link `kind=owner` dengan token sekali pakai berumur 60 detik,
   lalu membuka tab baru ke URL penukaran. Cookie akses yang dihasilkan berlaku 24 jam.
 - Link `share` bisa dibuka berkali-kali (beberapa perangkat) sampai `expires_at` atau dicabut.
@@ -251,11 +253,13 @@ Tugasnya:
   - nginx (diperjelas di putaran perbaikan 2): `Cache-Control: no-store` hanya dipasang di blok port 80
     (redirect yang membawa `?t=`). Blok host dev memakai `Cloudflare-CDN-Cache-Control: no-store`
     (header CDN, `Cache-Control` milik app tidak disentuh). Cookie `__Host-gate_s` dibuang dari header Cookie
-    yang diteruskan ke app dev, tetapi HANYA kemunculan pertama; karena browser bisa mengirim lebih dari
-    satu `__Host-gate_s`, Go menolak (401) request yang membawa lebih dari satu cookie akses. `error_log` level
+    yang diteruskan ke app dev, tetapi HANYA kemunculan pertama; Go menolak (401) request yang membawa lebih dari
+    satu cookie akses (lapis tambahan: browser menolak `__Host-` ber-`Domain` induk, jadi dua cookie hanya
+    datang dari klien non-browser; lihat putaran 10 dan 12). `error_log` level
     `crit` di blok dev dan gate (token tidak bocor ke log), realip di `deploy/cloudflare-realip.conf`.
     Cache Rule Bypass di Cloudflare wajib (lihat INSTALL).
-  - Batasan diketahui: websocket yang sudah terbuka tetap hidup setelah link dicabut.
+  - Batasan diketahui (keputusan pemilik 2026-12-19, putaran 12 butir K2): websocket yang sudah terbuka tetap
+    hidup setelah link dicabut sampai ditutup klien; sambungan baru ditolak.
 - **Uji nyata alur nginx + gate:** `scripts/e2e-nginx.sh` (tanpa TLS, tanpa websocket). Berjalan di CI
   (job `e2e`, masuk syarat job `ok`); tidak ada lagi flag `E2E_STRICT`.
 
@@ -266,7 +270,8 @@ Tugasnya:
    `project_listen_history` (diubah di putaran 3, butir 2: beberapa port, bukan satu; aturan pencatatan
    disempurnakan di putaran 4 dan 5, lihat tabel `project_listen_history` di "Model data"). Saat project
    stopped/exited, `/api/folders` mengirim
-   `ports` = port tetap + port listen yang tercatat (tanpa duplikat) dan UI mencabut semuanya; saat
+   `ports` = port tetap + port listen yang tercatat (tanpa duplikat) KECUALI port yang kini dipakai proses
+   lain (dilewati dan dilaporkan di `skippedPorts`; putaran 12, K1) dan UI mencabut `ports`; saat
    running/starting/blocked `ports` hanya port yang sedang dipakai. Tetap per-port, bukan per-folder:
    hanya port milik project itu yang dicabut. Nilai lama tidak dihapus saat app kembali ke port tetap,
    supaya link di port lama tetap bisa dicabut.
@@ -291,7 +296,8 @@ Tugasnya:
    method selain GET/HEAD lewat `return` (fase rewrite, sebelum body dibaca; GET/HEAD dengan body ditutup
    di putaran 3, butir 1); `limit_conn` 200 per IP di
    blok host dev. Diuji di `scripts/e2e-nginx.sh` lewat `/proc/<worker>/fd` (dengan kontrol positif).
-7. **Cookie `__Host-gate_s` ganda.** Komentar nginx dibetulkan (browser BISA mengirim lebih dari satu). Go
+7. **Cookie `__Host-gate_s` ganda.** Komentar nginx dibetulkan (revisi putaran 10 dan 12: browser menolak
+   `__Host-` ber-`Domain` induk, jadi ini lapis tambahan untuk klien non-browser). Go
    menolak (401) di `/_auth` dan `/exchange` bila header Cookie mentah memuat lebih dari satu cookie
    bernama access cookie. Nama cookie semula TIDAK diganti; diganti ke `__Host-gate_s` di putaran 9 (butir 4).
 8. **Parameter `t` milik app diteruskan.** `t` dianggap token Gate hanya bila berbentuk token (43 karakter
@@ -336,7 +342,7 @@ Tugasnya:
    dicatat lewat `slog.Warn` (pencatatan yang gagal diulang pada poll berikutnya). Migrasi DB lama otomatis
    di `store.Open`.
 3. **Nama cookie dengan spasi.** `__Host-gate_s =nilai` dibaca `net/http` sebagai `__Host-gate_s`, tetapi lolos penghitung
-   duplikat dan map nginx. Go kini men-`TrimSpace` nama setelah memisah di `=`; map nginx memakai pola
+   duplikat dan map nginx. Go kini men-trim spasi/tab di nama (`strings.Trim(name, " \t")`, bukan `TrimSpace`; putaran 10) setelah memisah di `=`; map nginx memakai pola
    `\s*__Host-gate_s\s*=` (tiga baris; awalan `\s*` ditambah di putaran 4, butir 5). Diuji di unit test dan
    `scripts/e2e-nginx.sh` (kasus map).
 4. **Pemeriksaan token dibatasi.** Paling banyak 4 parameter `t` berbentuk token (`maxTokenChecks`) yang
@@ -493,12 +499,10 @@ Tugasnya:
    berkas; penulis lepas lama tetap hidup di semua kasus. `TestStartRelativeSlashBinaryInProjectDirWorks`
    memastikan `bin/x` executable di folder project (pola `bin/rails server`) tetap jalan.
 
-**Status butir terbuka putaran 5 (diperbarui 2026-12-19):** (a) batas `t` (`maxTokenChecks`) sudah menjadi
-fail-closed (putaran 9, butir 3). (b) "Cabut semua akses" pada project `running` tidak ikut mencabut port
-riwayat: tetap terbuka (terkait keputusan lintas project: port listen tidak unik antar project).
-
-**Sengaja tidak dikerjakan (menunggu pemilik):** filter cabut-akses supaya "Cabut semua akses" tidak memutus
-project lain yang kebetulan memakai port yang sama (port listen tidak unik antar project).
+**Status butir terbuka putaran 5 (diperbarui 2026-12-19, ditutup di putaran 9 dan 12):** (a) batas `t`
+(`maxTokenChecks`) sudah fail-closed (putaran 9, butir 3). (b) "Cabut semua akses" pada project `running`
+hanya mencabut port yang sedang dipakainya (riwayat tidak disentuh, sengaja: riwayat hanya relevan saat
+project mati). (c) Filter cabut-akses lintas project: DIKERJAKAN di putaran 12 (K1), lihat di bawah.
 
 ### Putaran perbaikan 9 (2026-12-19, empat keputusan pemilik produk)
 
@@ -531,8 +535,8 @@ bertentangan (butir-butir itu sudah diubah di tempatnya, bukan hanya diberi cata
    (Cloudflare sudah HTTPS; e2e memakai header manual). Soal instalasi lama, lihat "Putaran perbaikan 10"
    butir 1 (revisi: cookie lama TIDAK otomatis tak berlaku; sesi lama harus dicabut lewat langkah upgrade).
 
-**Tetap terbuka (sengaja tidak disentuh):** filter cabut-akses lintas project (port listen tidak unik antar
-project) dan websocket yang masih hidup setelah link dicabut.
+**Butir terbuka putaran 9 ditutup di putaran 12:** filter cabut-akses lintas project (K1) dan websocket
+setelah pencabutan (K2).
 
 ### Putaran perbaikan 10 (2026-12-19, temuan review putaran 9)
 
@@ -552,7 +556,7 @@ project) dan websocket yang masih hidup setelah link dicabut.
 2. **Peringatan startup untuk nama lama.** `config.Load` menulis `slog.Warn` bila `access_cookie` = `"gate_s"`
    (tetap diterima agar instalasi tidak putus). Tes: `TestLoadWarnsOnLegacyAccessCookieName`.
 3. **Duplikat cookie: trim hanya spasi/tab.** `dupAccessCookie` memakai `strings.Trim(name, " \t")`
-   (bukan `TrimSpace`), karena spasi Unicode (U+2000, U+00A0, U+0085) tidak dibuang `net/http` dan tidak boleh
+   (bukan `TrimSpace`; spek putaran 2 butir 3 sudah disesuaikan), karena spasi Unicode (U+2000, U+00A0, U+0085) tidak dibuang `net/http` dan tidak boleh
    membuat nama beda dianggap cookie akses. Tes: `TestDuplicateAccessCookieUnicodeSpaceNotDuplicate`.
 4. **Penjelasan cookie ganda diperbaiki.** Dengan `__Host-` browser menolak cookie ber-Domain induk, jadi
    dua cookie akses hanya bisa datang dari klien non-browser (curl) atau nama tanpa awalan itu; penolakan
@@ -572,6 +576,39 @@ Hanya uji; kode Go tidak berubah. `scripts/e2e-nginx.sh` kini memeriksa lewat ng
    tanpa `Set-Cookie`, cookie pertama tetap sah; tanpa cookie -> terbit cookie baru yang berbeda.
 Ketiganya diuji dengan mutasi (batas `t` diubah, reuse dimatikan, `Secure` dimatikan): e2e gagal pada
 pemeriksaan yang bersangkutan.
+
+### Putaran perbaikan 12 (2026-12-19, dua keputusan pemilik produk dan temuan review akhir)
+
+**K1 (disetujui pemilik produk 2026-12-19): "Cabut semua akses" pada project berhenti melewati port yang kini
+dipakai proses lain.** Alasan: port listen tidak unik antar project; mencabut port riwayat yang kini dipakai
+project lain akan memutus akses ke sana. `/api/folders` untuk state stopped/exited mengirim `ports` = port tetap
++ riwayat KECUALI port yang kini listen (project mati tak punya listener, jadi pemakainya proses lain, termasuk
+project lain yang running), dan `skippedPorts` = daftar `{port, by}` (`by` = nama folder pemakai). UI menampilkan
+"Port X dilewati (sedang dipakai Y)" di baris, di konfirmasi, dan di pesan hasil; `revokeAll` hanya mencabut
+`ports`. Port yang dilewati tetap bisa dicabut lewat baris manual miliknya sendiri. Scan listener gagal -> tidak
+ada yang dilewati (perilaku lama; tak ada data untuk memutuskan). Butir spek "Cabut semua akses tepat sasaran"
+(putaran 2 butir 1) sudah diubah; risiko "cabut lintas project" ditutup. Tes: `TestStoppedProjectSkipsPortsInUseByOthers`,
+`TestStoppedProjectSkipsNothingWhenScanFails`, `TestUISkippedPortsLogic`.
+
+**K2 (disetujui pemilik produk 2026-12-19): websocket setelah pencabutan = batasan yang didokumentasikan.**
+Koneksi yang sudah terbuka hidup sampai ditutup klien (auth hanya di request upgrade); sambungan baru ditolak.
+Alasan: memutus koneksi terbuka butuh proxy sendiri atau reload nginx, di luar pendekatan A. Pertanyaan terbuka
+ditutup di "Aturan akses", INSTALL (bagian 11), dan checklist (bagian 9).
+
+Temuan review akhir (semua sesuai spek):
+- **O1** `gate revoke-all` menolak bila berkas database belum ada (tidak membuat database kosong), mencetak path
+  ABSOLUT dan jumlah link dicabut serta sesi aktif yang terdampak (`Store.ActiveSessions`). Bawaan `db_path` di
+  INSTALL diluruskan: bawaan kode `gate.db` relatif terhadap direktori kerja, jadi config harus mengisi
+  `/var/lib/devgate/gate.db` (sudah ada di `config.example.json`). Tes: `TestRevokeAllMissingDBFailsWithoutCreating`,
+  `TestRevokeAllPrintsAbsolutePath`.
+- **O2** Langkah upgrade INSTALL menambah build + install binary baru SEBELUM `revoke-all`, disambung `&&` supaya
+  Gate tidak start bila pencabutan gagal.
+- **O3** `api()` tidak lagi menelan `TimeoutError` saat membaca body (galat "server tidak menjawab (batas waktu 8
+  detik)"); hanya body kosong yang ditelan. `doRefresh` menolak respons non-array; dialog Bagikan menolak respons
+  tanpa `url`. Tes: `TestUIApiBodyTimeoutIsError`.
+- **O4** Tombol buat link bagikan memanggil `startAction()` di awal.
+- **O5** Spek: penjelasan cookie ganda dan `TrimSpace` diluruskan (putaran 2, 3, 6) sesuai putaran 10.
+- **O6** Komentar `serve` dan `revokeAllCmd` dipisah di `cmd/gate/main.go`.
 
 ### Keamanan (poin yang wajib dipenuhi)
 

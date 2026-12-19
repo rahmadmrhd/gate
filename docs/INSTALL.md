@@ -124,7 +124,7 @@ sudo systemctl start devgate
 - `domain`: ganti `domainmu.com` dengan domain aslimu. Hanya hostname (huruf, angka, tanda hubung, titik); tanpa `https://`, slash, atau port.
 - `gate_host`: ganti `gate.domainmu.com` (bawaan `gate.<domain>`); aturan penulisan sama dengan `domain`.
 - `owner_cookie`, `access_cookie`: nama cookie (bawaan `gate_owner` dan `__Host-gate_s`); huruf, angka, dan tanda baca token RFC 6265 saja (tanpa spasi, `;`, `=`, koma, atau tanda kutip).
-- `db_path`: lokasi SQLite (bawaan `/var/lib/devgate/gate.db`; folder `/var/lib/devgate` dibuat otomatis oleh systemd lewat `StateDirectory=devgate`).
+- `db_path`: lokasi SQLite. `config.example.json` mengisinya `/var/lib/devgate/gate.db` (folder `/var/lib/devgate` dibuat otomatis oleh systemd lewat `StateDirectory=devgate`); biarkan terisi. Bawaan kode bila dikosongkan adalah `gate.db` RELATIF terhadap direktori kerja proses, jangan dipakai di systemd.
 - `projects_root`: folder yang berisi subfolder project (mis. `/home/dev/projects`).
 - `exclude_dirs`: subfolder yang dilewati dari daftar project (bawaan `[".wt"]`).
 - File config harus berisi tepat satu objek JSON (data sisa setelah `}` ditolak) dan tanpa field yang tidak dikenal.
@@ -170,15 +170,17 @@ Versi lama menerbitkan cookie akses `gate_s`; versi baru `__Host-gate_s`. Keputu
 
 1. **Config.** Di `/etc/devgate/config.json` **hapus** baris `access_cookie` (atau ganti nilainya jadi `__Host-gate_s`). `config.example.json` lama menulis `"access_cookie": "gate_s"` secara eksplisit; bila dibiarkan, Gate tetap menerbitkan `gate_s` padahal map nginx baru hanya membuang `__Host-gate_s`, sehingga cookie akses **bocor ke app dev**. Gate mencatat peringatan saat start bila nama lama `gate_s` masih dipakai.
 2. **Nginx.** Pasang ulang `map` dari `deploy/nginx.conf.example` (tiga pola `__Host-gate_s`), lalu `sudo nginx -t`.
-3. **Cabut semua akses lama** saat Gate berhenti, lalu mulai ulang Gate dan muat ulang nginx bersamaan:
+3. **Build dan pasang binary baru, cabut semua akses lama, lalu mulai ulang.** Dari direktori repo; rantai `&&` membuat Gate TIDAK start bila ada langkah yang gagal (mis. database tak ditemukan):
 
 ```bash
-sudo systemctl stop devgate
-sudo -u dev /usr/local/bin/gate revoke-all -config /etc/devgate/config.json   # ganti "dev" sesuai User di devgate.service
-sudo systemctl start devgate && sudo systemctl reload nginx
+go build -o gate ./cmd/gate \
+  && sudo systemctl stop devgate \
+  && sudo install -m 0755 gate /usr/local/bin/gate \
+  && sudo -u dev /usr/local/bin/gate revoke-all -config /etc/devgate/config.json \
+  && sudo systemctl start devgate && sudo systemctl reload nginx
 ```
 
-`gate revoke-all` menandai semua link (share dan owner) sebagai dicabut, sehingga semua sesi lama tak berlaku; link bagikan lama harus dibuat ulang dari UI. Cookie `gate_s` yang tersisa di browser tidak dikenali lagi dan tidak berbahaya. Tanpa langkah 3, sesi lama tetap tersimpan di database sampai kedaluwarsa (maksimal 24 jam).
+Ganti `dev` sesuai `User` di `devgate.service`. `gate revoke-all` mencetak path database absolut yang dipakai, jumlah link yang dicabut, dan jumlah sesi aktif yang terdampak; ia menolak (exit non-nol) bila berkas database tidak ada dan tidak pernah membuat database kosong. Ia menandai semua link (share dan owner) sebagai dicabut, sehingga semua sesi lama tak berlaku; link bagikan lama harus dibuat ulang dari UI. Cookie `gate_s` yang tersisa di browser tidak dikenali lagi dan tidak berbahaya. Tanpa langkah 3, sesi lama tetap tersimpan di database sampai kedaluwarsa (maksimal 24 jam).
 
 ### IPv6
 
@@ -283,4 +285,4 @@ export default defineConfig({
 - **Lindungi `/etc/devgate/config.json`:** file ini berisi `password_hash` dan `totp_secret`; pastikan izinnya `600` dan jangan pernah dimasukkan ke git atau log.
 - **IP klien (`CF-Connecting-IP`):** contoh nginx memakai modul `realip` lewat snippet `cloudflare-realip.conf` (`set_real_ip_from` rentang Cloudflare + `real_ip_header CF-Connecting-IP`) di blok server Gate dan host dev, sehingga header itu hanya dipercaya bila request benar-benar datang dari Cloudflare. Klien yang menjangkau VPS langsung tidak bisa memalsukan IP untuk menghindari batas percobaan login. Perbarui daftar rentang dari https://www.cloudflare.com/ips/ secara berkala dan batasi firewall hanya untuk IP Cloudflare (lihat langkah 6).
 - **Cache Cloudflare:** Cache Rule **Bypass cache** untuk `*-dev.domainmu.com` wajib (langkah 3). Tanpa itu, berkas statis yang tersimpan di edge bisa diunduh tanpa melewati auth, termasuk setelah link dicabut.
-- **Batasan yang diketahui: WebSocket yang sudah terbuka tidak ikut terputus.** Auth hanya diperiksa saat request upgrade. Koneksi WebSocket (HMR dll.) yang sudah tersambung tetap hidup walau link dicabut atau kedaluwarsa setelahnya, sampai koneksi itu tutup sendiri (batas `proxy_read_timeout 1h` bila idle). Cabut akses lalu restart project bila koneksi yang sedang terbuka harus ikut putus. Keputusan perilaku ini menyusul dari pemilik produk.
+- **Batasan yang diketahui: WebSocket yang sudah terbuka tidak ikut terputus.** Auth hanya diperiksa saat request upgrade. Koneksi WebSocket (HMR dll.) yang sudah tersambung tetap hidup walau link dicabut atau kedaluwarsa setelahnya, sampai koneksi itu tutup sendiri (batas `proxy_read_timeout 1h` bila idle). Cabut akses lalu restart project bila koneksi yang sedang terbuka harus ikut putus; sambungan baru setelah pencabutan ditolak. Ini batasan yang didokumentasikan (keputusan pemilik produk 2026-12-19).

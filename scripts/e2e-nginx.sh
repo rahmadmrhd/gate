@@ -249,14 +249,21 @@ for mode in cl chunked; do
 done
 # GET HTTP/2 TANPA Content-Length tetapi dengan body (stream dari stdin): tidak terlihat oleh $devgate_has_body,
 # jadi jaring terakhir `client_max_body_size 1` di @exchange yang menolak (413 atau 401), tanpa file sementara.
-(sleep 0.3; head -c 2097152 /dev/zero | curl -s -o "$T/h2out" -w '%{http_code}' --http2-prior-knowledge --limit-rate 400k \
-  -X GET -T - -H "Host: $DEVH" "$U/upload" > "$T/h2code" 2>/dev/null) &
+# Pipeline di latar: $! adalah PID curl yang sebenarnya (elemen terakhir), bukan subshell; masuk PIDS supaya trap
+# cleanup membunuhnya bila tes gagal di tengah jalan.
+head -c 2097152 /dev/zero | curl -s -o "$T/h2out" -w '%{http_code}' --http2-prior-knowledge --limit-rate 400k \
+  -X GET -T - -H "Host: $DEVH" "$U/upload" > "$T/h2code" 2>/dev/null &
 UPL=$!
-for i in $(seq 1 8); do
-  sleep 0.25
+PIDS+=("$UPL")
+for i in $(seq 1 40); do # sampai 10 detik; unggahan penuh 2 MB @400k butuh ~5 detik bila TIDAK ditolak dini
   [ -z "$(tmp_body_fds)" ] || { kill "$UPL" 2>/dev/null; fail "GET HTTP/2 tanpa Content-Length tanpa akses menulis body ke file sementara nginx"; }
+  kill -0 "$UPL" 2>/dev/null || break
+  sleep 0.25
 done
-kill "$UPL" 2>/dev/null || true; wait "$UPL" 2>/dev/null || true
+if kill -0 "$UPL" 2>/dev/null; then kill "$UPL" 2>/dev/null; fail "curl h2 GET+body tidak selesai (nginx tidak menolak dini)"; fi
+wait "$UPL" 2>/dev/null || true
+H2S=$(cat "$T/h2code")
+case "$H2S" in 413|401) ;; *) fail "GET HTTP/2 tanpa Content-Length tanpa akses harus 413 atau 401, dapat [$H2S]" ;; esac
 H2C=$(code --http2-prior-knowledge -H "Host: $DEVH" "$U/")
 [ "$H2C" = 401 ] || fail "GET HTTP/2 biasa tanpa akses harus 401 (h2c aktif?), dapat $H2C"
 # Penukaran token GET biasa (tanpa body) tetap 302; upload sah dengan cookie tetap lolos (dicek di (e) dan kontrol positif).

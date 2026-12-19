@@ -104,7 +104,11 @@ Tugasnya:
 - `project_ports`: `project` (unik), `port` (unik); port tetap per project (lihat "Port tetap per project").
 - `project_listen_history`: `project` + `port` (kunci gabungan, port tidak unik antar project), `seen` (urutan
   per project); maksimum 8 port terbaru per project. Isinya port listen sah yang BEDA dari port tetap, dicatat
-  saat app mengabaikan env `PORT` (lihat "Putaran perbaikan 2", butir 1, dan "Putaran perbaikan 3", butir 2).
+  saat app mengabaikan env `PORT` (lihat "Putaran perbaikan 2", butir 1, "Putaran perbaikan 3", butir 2, dan
+  "Putaran perbaikan 4" dan "5" untuk aturan pencatatan: semua listener sah dicatat termasuk saat port
+  tetap juga listen; dicatat ulang tiap 5 menit selama masih listen, dan SEMUA yang masih listen dicatat
+  ulang begitu ada port baru; port yang ditampilkan dicatat paling akhir; gagal menulis ke DB menunda
+  percobaan ulang 30 detik).
   Menggantikan tabel lama `project_listen_ports` (satu port per project); `store.Open` memigrasikan isinya
   dan membuang tabel lama (idempoten).
 - Token adalah string acak, **bukan** HMAC, karena pencabutan butuh database.
@@ -246,22 +250,26 @@ Tugasnya:
 
 1. **"Cabut semua akses" tepat sasaran.** App boleh mengabaikan env `PORT` dan listen di port lain, dan
    link dibuat untuk port listen itu. Runner mencatat port listen sah yang BEDA dari port tetap ke
-   `project_listen_history` (hanya saat belum tercatat; diubah di putaran 3, butir 2: beberapa port, bukan
-   satu). Saat project stopped/exited, `/api/folders` mengirim
+   `project_listen_history` (diubah di putaran 3, butir 2: beberapa port, bukan satu; aturan pencatatan
+   disempurnakan di putaran 4 dan 5, lihat tabel `project_listen_history` di "Model data"). Saat project
+   stopped/exited, `/api/folders` mengirim
    `ports` = port tetap + port listen yang tercatat (tanpa duplikat) dan UI mencabut semuanya; saat
    running/starting/blocked `ports` hanya port yang sedang dipakai. Tetap per-port, bukan per-folder:
    hanya port milik project itu yang dicabut. Nilai lama tidak dihapus saat app kembali ke port tetap,
    supaya link di port lama tetap bisa dicabut.
 2. **PGID tidak didaur ulang diam-diam.** `pgid` dinolkan segera setelah proses induk selesai bila grup
    kosong; bila anggota yatim masih hidup, goroutine pemantau memeriksa tiap 500 ms sampai grup kosong.
-   Stop/StopAll tidak pernah menyinyal grup asing.
+   Celah mengirim sinyal ke grup asing DIPERKECIL, bukan ditiadakan: antara grup kosong dan pgid
+   dinolkan masih ada jeda (paling lama 500 ms bila ada anggota yatim), dan PID harus berputar penuh dalam
+   jeda itu agar grup asing sempat terkena (diperjelas di putaran 5, butir 7).
 3. **Scan tidak basi.** `discover.Scan` hanya mengembalikan hasil pemindaian yang DIMULAI setelah
    panggilan: bila ada pemindaian berjalan, pemanggil ikut pemindaian berikutnya (dibagi dengan pemanggil
    lain yang datang sebelum ia mulai). Restart tidak lagi mendapat `ErrPortInUse` palsu.
 4. **Menunggu pipa log hanya sekali.** Saat project exited, runner menunggu sisa log paling lama 1 detik
    SEKALI; poll berikutnya tidak menunggu lagi (proses yang lepas grup lewat `setsid` tapi masih memegang
    stdout tidak memperlambat status). Diubah di putaran 3, butir 6: ujung baca pipa TIDAK lagi ditutup di
-   sini (menutupnya membuat proses lepas itu mati kena SIGPIPE).
+   sini (menutupnya membuat proses lepas itu bisa berhenti kena SIGPIPE/EPIPE; tidak dijamin, lihat
+   putaran 5, butir 7).
 5. **Shutdown tidak bisa disusul Start.** `StopAll` menandai runner `closed` di bawah kunci Start;
    Start/Restart sesudahnya mengembalikan `ErrClosed` (HTTP 503).
 6. **Body besar tanpa akses tidak menyentuh disk.** Diuji di nginx 1.28: tanpa penjaga, POST besar tanpa
@@ -316,7 +324,7 @@ Tugasnya:
    di `store.Open`.
 3. **Nama cookie dengan spasi.** `gate_s =nilai` dibaca `net/http` sebagai `gate_s`, tetapi lolos penghitung
    duplikat dan map nginx. Go kini men-`TrimSpace` nama setelah memisah di `=`; map nginx memakai pola
-   `\s*gate_s\s*=` (tiga baris; awalan `\s*` ditambah di putaran 4, butir 4). Diuji di unit test dan
+   `\s*gate_s\s*=` (tiga baris; awalan `\s*` ditambah di putaran 4, butir 5). Diuji di unit test dan
    `scripts/e2e-nginx.sh` (kasus map).
 4. **Pemeriksaan token dibatasi.** Paling banyak 4 parameter `t` berbentuk token (`maxTokenChecks`) yang
    diperiksa ke DB per request; selebihnya diabaikan (dianggap parameter app dev, bukan token Gate), supaya
@@ -329,8 +337,9 @@ Tugasnya:
    menutup ujung baca pipa. Goroutine penguras di `Start` terus menguras ke ring log sampai semua penulis
    menutup pipa (EOF); ia dihentikan lewat `closeLog` saat `Stop` dan saat `Start` ulang project yang sama
    (ujung baca lama dilepas), sehingga tidak bocor. Proses yang lepas grup (`setsid`) dan masih memegang
-   stdout kini bertahan selama project belum di-Stop/Start ulang; `Stop` tetap membuatnya mati kena SIGPIPE
-   pada tulisan berikutnya (disengaja: project memang dihentikan).
+   stdout kini bertahan selama project belum di-Stop/Start ulang; `Stop` melepas pipa sehingga proses itu
+   BISA berhenti kena SIGPIPE/EPIPE pada tulisan berikutnya (disengaja: project memang dihentikan). Ini
+   tidak dijamin: tergantung runtime proses itu (Python atau `trap` PIPE bisa tetap hidup); hentikan manual.
 
 #### Putaran perbaikan 4 (2026-12-19; temuan review putaran 3 yang sudah diverifikasi dua reviewer; dikerjakan implementer, bukan keputusan baru pemilik)
 
@@ -345,7 +354,8 @@ Tugasnya:
 3. **Tombol Stop pada `exited`.** UI mengaktifkan Stop juga untuk status `exited`. Server idempoten
    (`Stop` pada project tanpa grup hidup hanya melepas pipa log dan menghapus entri; tes). Stop membunuh
    ANGGOTA GRUP proses; proses yang lepas grup (`setsid`) bukan anggota: ia mati hanya bila MASIH MENULIS
-   ke stdout, karena pipa dilepas dan tulisan berikutnya kena SIGPIPE. `docs/e2e-checklist.md` dikoreksi.
+   ke stdout DAN runtime-nya mati kena SIGPIPE/EPIPE (tidak dijamin; Python atau `trap` PIPE bisa tetap
+   hidup, hentikan manual). `docs/e2e-checklist.md` dikoreksi.
 4. **FD pipa log tidak tertahan.** Goroutine penguras menutup ujung baca saat EOF (semua penulis selesai),
    tidak menunggu Stop; FD tidak naik per project exited (tes). Proses lepas yang masih menulis tidak
    terpengaruh karena EOF baru terjadi setelah semua penulis menutup pipa.
@@ -357,6 +367,44 @@ Tugasnya:
 6. **Sinkron komentar/dokumen** yang menyebut satu "port listen terakhir" atau "tutup pipa" (runner, web,
    UI, checklist, spek) menjadi "beberapa port listen sah terakhir" dan "pipa ditutup saat EOF atau saat
    Stop/Start ulang".
+
+#### Putaran perbaikan 5 (2026-12-19; temuan review putaran 4 yang sudah diverifikasi dua reviewer; dikerjakan implementer, bukan keputusan baru pemilik)
+
+1. **Riwayat port tidak tergeser (A).** Begitu satu poll menemukan port yang jatuh tempo (baru terlihat, atau
+   sudah 5 menit sejak dicatat), SEMUA port sah yang masih listen pada poll itu dicatat ulang, tidak menunggu
+   5 menit per port; port yang sedang ditampilkan (`valid[0]`) dicatat paling akhir sehingga menjadi yang
+   terbaru, bukan yang tertua. Dengan 9 port sah sekaligus (riwayat maksimum 8), port tampil dan port tetap
+   tetap ada di `PortsOf`; port utama yang terus listen tidak tergeser oleh port lain yang datang-pergi dalam
+   kurang dari 5 menit. Tes: `TestNineListenersKeepShownAndFixedPort`, `TestMainPortSurvivesChurnOfOtherPorts`.
+2. **Log lama tidak tercampur log baru (B).** `Start` kini melepas penguras proses lama (`closeLog`, yang
+   sekarang juga menunggu penguras selesai dan mem-flush sisa baris tanpa newline) SEBELUM penguras baru
+   jalan. Sebelumnya sisa baris lama ("partial") menyatu dengan keluaran baru ("partialnew"). Tes:
+   `TestRestartDoesNotMixPartialLineWithNewOutput`.
+3. **Gagal menulis DB menunda percobaan ulang (C).** Galat `AddListenPort` menjadwalkan percobaan ulang 30
+   detik untuk port yang gagal dan membatalkan sisa batch, supaya DB yang macet tidak menambah waktu tunggu
+   (maks 3 detik) pada tiap poll. Tes: `TestListenWriteFailureBacksOff` (jam palsu).
+4. **Tidak ada baris "manual" ganda (D).** `runner.Status` punya field baru `Listen` (semua port loopback
+   sah milik grup project); `/api/folders` menandai semuanya sebagai milik folder, bukan hanya `Status.Port`.
+   Tes: `TestExternalRowsHideAllGroupListeners`.
+5. **Cabut semua akses melanjutkan semua port (E).** UI memakai `Promise.allSettled`: semua port dicoba
+   walau ada yang gagal, lalu pesan menyebut port yang gagal (beserta alasannya) dan yang berhasil.
+6. **E2E h2 lebih ketat (F).** Tes GET HTTP/2 tanpa Content-Length menunggu curl benar-benar selesai,
+   mewajibkan status 413 atau 401, memakai PID curl yang sebenarnya (bukan subshell), dan memasukkannya ke
+   daftar `PIDS` yang dibunuh trap cleanup bila tes gagal.
+7. **Klaim dokumen diperjelas (G).** (a) "Proses lepas pasti mati kena SIGPIPE" diganti: ia BISA berhenti
+   kena SIGPIPE/EPIPE saat pipa dilepas, tergantung runtime proses itu (Python atau `trap` PIPE bisa tetap
+   hidup); tidak dijamin, hentikan manual. (b) "Tidak pernah menyinyal grup asing" diganti: celahnya
+   DIPERKECIL (PID harus berputar penuh dalam jeda paling lama 500 ms antara grup kosong dan pgid dinolkan);
+   komentar `runner.go` disesuaikan. (c) Referensi putaran dan komentar tes yang menyebut satu "port listen
+   terakhir" dibetulkan. (d) `docs/INSTALL.md` langkah 7: `grep -rn default_server /etc/nginx/` sebelum
+   memasang catch-all, dan dampak ke site lain (`duplicate default server`; perilaku "server pertama jadi
+   default" berubah menjadi penolakan).
+
+**Masih terbuka (menunggu pemilik; sengaja tidak dikerjakan di putaran 5):** (a) batas jumlah `t` yang
+diperiksa per request (`maxTokenChecks`, putaran 3 butir 4) saat ini melewatkan sisanya sebagai parameter app;
+menjadikannya fail-closed (tolak 401 bila melebihi batas) mengubah perilaku di spek; (b) "Cabut semua akses"
+pada project `running` tidak ikut mencabut port riwayat (terkait keputusan lintas project: port listen tidak
+unik antar project).
 
 **Sengaja tidak dikerjakan (menunggu pemilik):** filter cabut-akses supaya "Cabut semua akses" tidak memutus
 project lain yang kebetulan memakai port yang sama (port listen tidak unik antar project).

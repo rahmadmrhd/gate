@@ -324,6 +324,15 @@ done
 curl -s -D "$T/h.h" -o /dev/null -H "Host: $DEVH" -H "Cookie: $SA" "$U/?%74=$TOKEN"
 grep -q '^HTTP/[0-9.]* 302' "$T/h.h" || { cat "$T/h.h" >&2; fail "%74=<token terpakai> dengan cookie sah harus dibersihkan (302)"; }
 
+# (i) Host berhuruf besar diperlakukan sama dengan huruf kecil: nginx menurunkan huruf Host sebelum mencocokkan
+# server_name regex dan mengisi $host, jadi `~` (case-sensitive) cukup dan Gate menerima nama yang sama.
+UPH=$(printf '%s' "$DEVH" | tr 'a-z' 'A-Z')
+[ "$UPH" != "$DEVH" ] || fail "uji huruf besar tidak berarti (Host tak berubah)"
+[ "$(code -H "Host: $UPH" -H "Cookie: $SA" "$U/")" = 200 ] || fail "Host berhuruf besar dengan cookie sah harus 200 (sama dengan huruf kecil)"
+[ "$(code -H "Host: $UPH" "$U/")" = 401 ] || fail "Host berhuruf besar tanpa cookie harus 401, bukan jatuh ke catch-all"
+curl -s -D "$T/up.h" -o /dev/null -H "Host: $UPH" "$U/?t=$STOK"
+grep -q '^HTTP/[0-9.]* 302' "$T/up.h" || { cat "$T/up.h" >&2; fail "Host berhuruf besar: penukaran token harus 302"; }
+
 # (g) lebih dari 4 parameter t berbentuk token -> 401 polos lewat nginx (fail-closed); 4 -> alur normal.
 F1=$(printf 'A%.0s' $(seq 1 43)); F2=$(printf 'B%.0s' $(seq 1 43)); F3=$(printf 'C%.0s' $(seq 1 43))
 F4=$(printf 'D%.0s' $(seq 1 43)); F5=$(printf 'E%.0s' $(seq 1 43))

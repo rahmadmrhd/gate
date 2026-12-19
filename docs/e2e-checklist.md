@@ -49,6 +49,9 @@ Checklist ini untuk memverifikasi Dev Gate secara nyata bersama nginx, Cloudflar
 - [ ] Salin cookie `__Host-gate_s` dari port A dan kirim ke host port B -> ditolak `401` polos.
 - [ ] Buka link bagikan yang sama berulang kali di browser yang sudah punya cookie akses (mis. 25 kali) -> tetap `302` bersih tanpa `Set-Cookie` baru; sesi pertama (perangkat lain yang memakai link itu) tetap berfungsi.
 - [ ] URL dengan lebih dari 4 parameter `t` berbentuk token (43 karakter) -> `401` polos di host dev, walau cookie sah dan walau salah satunya token Gate sah.
+- [ ] Dua project A dan B berhenti, keduanya pernah memakai port X dan masing-masing punya link bagikan di X: klik **Cabut semua akses** pada baris A -> konfirmasi menyebut "(hanya link project A)"; link A mati, link B TETAP hidup (sampai dicabut dari baris B atau baris manual port X).
+- [ ] Listener lain di port riwayat yang bind `0.0.0.0` atau `::1` (bukan `127.0.0.1`): port itu TIDAK dilewati, tetap dicabut dari baris project.
+- [ ] Sesi pemilik habis (hapus cookie `gate_owner`) saat dialog Bagikan terbuka atau sesudah klik **Cabut**: layar login tampil bersih, tanpa pesan sisa dan tanpa dialog terbuka di atasnya.
 - [ ] Batasan diketahui (bukan kegagalan): project A berhenti dengan riwayat port X; sesudah UI memuat daftar, project B mulai listen di port X, lalu pemilik menekan **Cabut semua akses** pada A -> konfirmasi (yang menyebut port X) memakai data beberapa detik lalu, jadi akses ke port X ikut dicabut. Konfirmasi dialog adalah pengaman; muat ulang daftar bila ragu.
 - [ ] Klik **Restart** pada project yang butuh beberapa detik untuk berhenti (mis. app yang menahan SIGTERM sampai ~5 dtk) -> UI tidak menampilkan "server tidak menjawab" selama proses sampai ~30 dtk; **Stop** serupa sampai ~15 dtk.
 - [ ] (Otomatis di e2e) Token Gate yang disamarkan (`?%74=<token>`, `?t=<token dengan karakter ber-%XX>`) ditukar/dibersihkan lewat 302, tidak sampai ke app dev walau cookie sah.

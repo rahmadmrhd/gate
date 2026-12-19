@@ -273,8 +273,10 @@ Tugasnya:
    stopped/exited, `/api/folders` mengirim
    `ports` = port tetap + port listen yang tercatat (tanpa duplikat) KECUALI port yang kini dipakai proses
    lain (dilewati dan dilaporkan di `skippedPorts`; putaran 12, K1) dan UI mencabut `ports`; saat
-   running/starting/blocked `ports` hanya port yang sedang dipakai. Tetap per-port, bukan per-folder:
-   hanya port milik project itu yang dicabut. Nilai lama tidak dihapus saat app kembali ke port tetap,
+   running/starting/blocked `ports` hanya port yang sedang dipakai. Per port DAN project (diubah putaran 17, K4;
+   semula "per-port, bukan per-folder"): tombol di baris project hanya mencabut link yang kolom `links.project`-nya
+   folder project itu atau subfoldernya, pada port-port di `ports`; link project lain di port yang sama tidak
+   tersentuh. Tombol di baris manual tetap per port (semua link di port itu). Nilai lama tidak dihapus saat app kembali ke port tetap,
    supaya link di port lama tetap bisa dicabut.
 2. **PGID tidak didaur ulang diam-diam.** `pgid` dinolkan segera setelah proses induk selesai bila grup
    kosong; bila anggota yatim masih hidup, goroutine pemantau memeriksa tiap 500 ms sampai grup kosong.
@@ -617,7 +619,7 @@ Temuan review akhir (semua sesuai spek):
 
 - **G1 Batas waktu per endpoint.** `api()` menerima `timeoutMs` opsional. GET dan endpoint cepat tetap 8 dtk
   (`API_TIMEOUT_MS`); Stop 15 dtk (`STOP_TIMEOUT_MS`) dan Restart 30 dtk (`RESTART_TIMEOUT_MS`) karena server sah
-  memakai sampai ~9 dtk (SIGTERM 5 + SIGKILL 3 + 1) dan ~19 dtk (Stop + batas Start 10). Konstanta server
+  memakai sampai ~11 dtk (SIGTERM 5 + SIGKILL 3 + 1 + tunggu log 1 + margin 1; semula tertulis ~9 dtk, dikoreksi di putaran 14 dan 16) dan ~21 dtk (Stop + batas Start 10; semula ~19 dtk). Konstanta server
   diekspor sebagai `runner.MaxStopDuration` dan `runner.MaxRestartDuration`; tes membandingkan `app.js` dengan
   keduanya. `REFRESH_WAIT_MS` tetap diturunkan dari `API_TIMEOUT_MS` (refresh hanya berisi GET). Pesan galat
   menyebut batas yang dipakai. Tes: `TestUITimeoutsExceedServerLimits`, `TestUIApiBodyTimeoutIsError`.
@@ -681,6 +683,73 @@ Temuan review akhir (semua sesuai spek):
   `refreshFresh` serentak tidak saling melepas). Tes node: `TestUIRefreshFreshReleasesStuckSecondRefresh`,
   `TestUIRefreshFreshConcurrentCallersShareNewRefresh`; tiga mutasi (hapus `releaseRefresh(next)`, hapus `refreshSeq++`,
   hapus guard) masing-masing membuat tes gagal.
+
+### Putaran perbaikan 16 (2026-12-19, temuan review akhir putaran 1-15; sesuai spek)
+
+- **P3 Dialog Bagikan.** Nomor urut per pembukaan dialog (`shareSeq`; `openShare` dan event `close` menaikkannya). Respons
+  "Buat link" yang tiba sesudah dialog ditutup atau berganti ke project lain tidak menampilkan URL-nya (hanya pesan "Link
+  dibuat, tetapi dialog sudah ditutup; lihat daftar link aktif" dan refresh daftar), dan tidak mengubah tombol dialog yang
+  baru. Tombol Buat link dimatikan selama request (klik ganda tidak lagi membuat dua link).
+- **P4 Poll lama sesudah logout.** `showLogin()` memanggil `abandonRefreshes()` (`refreshing = null`, `refreshSeq++`), sehingga
+  hasil dan galat poll yang masih jalan diabaikan dan tidak membuka UI lagi.
+- **P7 Galat poll hilang saat pulih.** Pesan dari poll ditandai (`setMsg(text, true)`); refresh sukses berikutnya
+  (`clearPollMsg`) menghapus HANYA pesan bertanda itu. Pesan aksi pemilik (tanpa tanda) tidak ikut terhapus.
+- **P5 INSTALL.** Pemeriksaan `nginx -T | grep default_server` dan penghapusan `sites-enabled/default` dipindah ke langkah 6,
+  SEBELUM `nginx -t` (contoh konfigurasi sudah berisi catch-all, jadi urutan lama gagal di Debian/Ubuntu); langkah 7
+  merujuknya dan menutup dengan `nginx -t && systemctl reload nginx`.
+- **P6 Angka durasi.** Komentar `app.js` dan butir G1 spek disamakan dengan `runner.go` (Stop ~11 dtk, Restart ~21 dtk).
+- **Tes.** `TestUIShareDialogIgnoresLateResponseAndDoubleClick`, `TestUIShowLoginAbandonsRefreshes` (juga memeriksa isi
+  `showLogin`), `TestUIPollErrorClearsOnRecoveryButActionMessageStays`. Semua skrip node dibungkus `guardJS`: skrip yang
+  berhenti diam-diam (promise tak pernah selesai, node keluar 0) dihitung GAGAL; ini menemukan satu tes yang semula lolos
+  walau mutasinya aktif. Delapan mutasi (hapus `abandonRefreshes`, hapus cek `mine`, hapus cek busy, `setBusy` tanpa
+  guard, `fail` tanpa guard, `clearPollMsg` selalu menghapus, hapus `clearPollMsg`, galat poll tanpa tanda) masing-masing
+  membuat tes gagal.
+- **Menunggu keputusan pemilik, SENGAJA tidak dikerjakan:** P1 (port yang dilewati tidak punya baris manual bila listener
+  hanya di `::1` atau `0.0.0.0`, jadi tak bisa dicabut lewat baris sendiri) dan P2 (cabut lintas project saat kedua project
+  berhenti dan keduanya memiliki port riwayat yang sama). KEDUANYA diputuskan pemilik dan dikerjakan di putaran 17
+  (K3 dan K4).
+
+### Putaran perbaikan 17 (2026-12-19, dua keputusan pemilik produk dan temuan review akhir)
+
+**K3 (disetujui pemilik produk 2026-12-19; menyempurnakan K1 putaran 12).** Port riwayat project berhenti dilewati HANYA
+bila listener-nya lolos `discover.Eligible` (bind `127.0.0.1` dan port diizinkan), sehingga port yang dilewati
+selalu punya baris manual untuk dicabut. Listener `::1` atau `0.0.0.0` TIDAK membuat port dilewati: port itu tetap
+dicabut dari baris project (listener seperti itu bukan target yang bisa dibuka/dibagikan Gate, jadi tak ada link
+sah milik proses itu). Alasan: tanpa syarat ini port yang dilewati tak bisa dicabut lewat baris mana pun. Butir K1
+putaran 12 ("kini listen oleh proses di luar project") dipersempit dengan syarat ini. Bila beberapa soket memakai satu
+port, nama pemakai yang terbaca menang atas "(tanpa nama)" (Q5). Tes: `TestStoppedProjectSkipsPortsInUseByOthers`
+(kasus `0.0.0.0`, `::1`, dan dua soket).
+
+**K4 (disetujui pemilik produk 2026-12-19): cabut per port DAN project.** Tombol "Cabut semua akses" di baris project
+mengirim `{"project": <nama folder>}` ke `POST /api/ports/{port}/revoke-all`; server mencocokkan `links.project`
+(jalur cwd penuh) dengan folder project di `projects_root` (jalur itu sendiri, subfoldernya `dir/...`, dan jalur nyata
+setelah symlink diselesaikan): `Store.RevokeByPortAndProject`, `links.Service.RevokeProject`. Awalan nama mirip
+(`app` vs `appx`) tidak cocok; folder tak dikenal -> 404 tanpa mencabut apa pun; project tanpa link -> `revoked: 0`.
+Baris manual dan body `{}` tetap per port (semua link di port itu). Alasan: port listen tidak unik antar project, dan
+mencabut dari baris A tidak boleh mematikan link B yang hanya kebetulan memakai port riwayat yang sama (risiko "cabut
+lintas project" ditutup, termasuk saat kedua project berhenti). Batasan yang diketahui: app yang cwd-nya di luar folder
+project (mis. symlink keluar dari `projects_root`) tak tercabut dari baris project; cabut lewat baris manual port itu.
+Butir spek "Cabut semua akses tepat sasaran" (putaran 2 butir 1) sudah diubah. Tes: `TestRevokeAllByProjectOnlyTouchesThatProjectsLinks`
+(dua project, link A tidak tercabut saat cabut dari B; subfolder; nama mirip; tanpa link; 404; per port),
+`TestRevokeByPortAndProject`, `TestRevokeProjectMatchesRealPathAndLeavesOthers`, `TestUIRevokeAllSendsProjectOnlyFromProjectRows`.
+
+Temuan reviewer (tiap klaim diverifikasi di kode lebih dulu):
+- **Q1 TERKONFIRMASI.** Urutan upgrade `start devgate` lalu `reload nginx` memberi jeda tempat Gate sudah menerbitkan
+  `__Host-gate_s` sementara nginx masih memakai map lama. INSTALL kini: `nginx -t` + reload nginx SEBELUM start devgate, dalam
+  satu rantai `&&` (reload gagal -> Gate tetap mati).
+- **Q2 TERKONFIRMASI.** Restart tanpa `commandId` memanggil `Runner.Status` (pindai `ss`, bisa sampai 10 dtk) hanya untuk
+  membaca ID perintah yang tetap sejak Start. Ditambah `Runner.CommandID(project)` tanpa pindai. Tes: `TestCommandIDNeedsNoScan`
+  dan penegasan `CommandID=1 Status=0` di tes restart.
+- **Q3 TERKONFIRMASI.** `#msg` berada di luar `#app` (terlihat di layar login), dialog `showModal` tetap di atas login, dan
+  `revokeLink`/share-create tidak menangani 401. Kini `showLogin` memanggil `dropPendingUi()` (batalkan refresh, naikkan
+  `actionSeq` sehingga pesan `revokeAll` yang tertunda tak ditulis, kosongkan pesan, tutup dialog Bagikan dan custom) dan
+  `actionError(e)` (401 -> `showLogin`) dipakai `revokeLink` dan galat share-create. Dialog custom tidak diubah: 401 di sana
+  bisa berarti password salah. Tes: `TestUISessionExpiryDropsPendingUi` (lima mutasi masing-masing membuatnya gagal).
+- **Q4 DITOLAK (tidak diubah).** nginx menurunkan huruf `Host` sebelum mencocokkan `server_name` regex dan mengisi `$host`,
+  jadi `~` (case-sensitive) sudah cukup: e2e baru (i) memastikan `Host` berhuruf besar menghasilkan 200 dengan cookie sah,
+  401 tanpa cookie, dan penukaran 302, sama dengan huruf kecil. Hanya tes e2e yang ditambah sebagai penjaga.
+- **Q5 TERKONFIRMASI.** `inUse` hanya mengambil entri pertama; kini nama yang terbaca menimpa "(tanpa nama)". Tes di
+  `TestStoppedProjectSkipsPortsInUseByOthers` (kasus `tengah`).
 
 ### Keamanan (poin yang wajib dipenuhi)
 

@@ -146,9 +146,14 @@ sudo ln -s /etc/nginx/sites-available/devgate /etc/nginx/sites-enabled/devgate
 
 `cloudflare-realip.conf` berisi rentang IP Cloudflare (`set_real_ip_from`) dan `real_ip_header CF-Connecting-IP`. Snippet ini di-`include` hanya di blok server Gate dan blok host dev (bukan level `http`), supaya vhost lain di server yang sama tidak ikut berubah. Periksa daftar rentangnya berkala di https://www.cloudflare.com/ips/.
 
-Uji sintaks sebelum memuat ulang nginx:
+**Sebelum `nginx -t`: bereskan `default_server` yang sudah ada.** Contoh konfigurasi sudah berisi dua blok catch-all (`listen 80 default_server;` dan `listen 443 ssl default_server;`, lihat langkah 7), dan satu pasangan alamat:port hanya boleh punya satu `default_server`. Di Debian/Ubuntu site default bawaan juga memakainya, sehingga `nginx -t` langsung gagal dengan `a duplicate default server` bila langkah ini dilewati. Jalankan urutan ini (penjelasannya ada di langkah 7):
 
 ```bash
+# 1. Siapa yang sudah memakai default_server? (semua yang muncul di port 80/443 harus dibereskan)
+sudo nginx -T 2>&1 | grep -E '^# configuration file|default_server|\[emerg\]'
+# 2. Hapus site default bawaan Debian/Ubuntu (berkas di sites-available boleh dibiarkan)
+sudo rm -f /etc/nginx/sites-enabled/default
+# 3. Baru uji sintaks dan muat ulang
 sudo nginx -t
 sudo systemctl reload nginx
 ```
@@ -177,8 +182,11 @@ go build -o gate ./cmd/gate \
   && sudo systemctl stop devgate \
   && sudo install -m 0755 gate /usr/local/bin/gate \
   && sudo -u dev /usr/local/bin/gate revoke-all -config /etc/devgate/config.json \
-  && sudo systemctl start devgate && sudo systemctl reload nginx
+  && sudo nginx -t && sudo systemctl reload nginx \
+  && sudo systemctl start devgate
 ```
+
+Urutannya disengaja: nginx dimuat ulang (map baru aktif) SEBELUM Gate dinyalakan. Bila Gate dinyalakan lebih dulu, di jeda sebelum reload Gate sudah menerbitkan `__Host-gate_s` sementara nginx masih memakai map lama yang tidak membuangnya, sehingga cookie akses bisa ikut terkirim ke app dev. Bila `nginx -t` atau reload gagal, rantai berhenti dan Gate tetap mati: perbaiki konfigurasi nginx, lalu jalankan `sudo systemctl reload nginx && sudo systemctl start devgate`. Selama jeda ini host dev menjawab galat (Gate mati); itu wajar.
 
 Ganti `dev` sesuai `User` di `devgate.service`. `gate revoke-all` mencetak path database absolut yang dipakai, jumlah link yang dicabut, dan jumlah sesi aktif yang terdampak; ia menolak (exit non-nol) bila berkas database tidak ada dan tidak pernah membuat database kosong. Ia menandai semua link (share dan owner) sebagai dicabut, sehingga semua sesi lama tak berlaku; link bagikan lama harus dibuat ulang dari UI. Cookie `gate_s` yang tersisa di browser tidak dikenali lagi dan tidak berbahaya. Tanpa langkah 3, sesi lama tetap tersimpan di database sampai kedaluwarsa (maksimal 24 jam).
 
@@ -196,12 +204,16 @@ Contoh konfigurasi hanya listen di IPv4. Bila memakai record `AAAA` dan server p
 
 Tanpa vhost penangkap semua, request dengan `Host` yang tidak dikenal (alamat IP polos, domain lain yang diarahkan ke VPS, `0-dev.domainmu.com`, dst.) jatuh ke server **pertama** yang listen di port yang sama: blok gate, atau site default bawaan nginx. Site default memakai access log `combined` yang menulis URL lengkap (termasuk `?t=TOKEN`), dan blok gate akan melayani host yang bukan miliknya. Karena itu pasang dua blok catch-all yang sudah ada di bagian bawah `deploy/nginx.conf.example` (`listen 80 default_server;` dan `listen 443 ssl default_server;`) dan lakukan ini:
 
+Pemeriksaan dan penghapusan site default (butir 0 dan 1) SUDAH dijalankan di langkah 6 sebelum `nginx -t`; bagian ini menjelaskan alasannya dan menambah pemeriksaan IPv6, TLS, dan dampak ke site lain.
+
 0. **Periksa dulu siapa yang sudah memakai `default_server`**: `sudo nginx -T 2>&1 | grep -E '^# configuration file|default_server|\[emerg\]'` (`nginx -T` mencetak seluruh konfigurasi hasil `include`, termasuk berkas di luar `/etc/nginx/sites-enabled/`, dengan baris `# configuration file <path>` sebagai penanda asal tiap baris; `2>&1` dan `[emerg]` memperlihatkan galat bila konfigurasi saat ini sudah gagal diuji). Bila `nginx -t` atau `nginx -T` gagal, pakai cadangan `sudo grep -rn default_server /etc/nginx/`. Satu pasangan alamat:port hanya boleh punya satu `default_server`; semua yang muncul di port 80/443 harus dibereskan sebelum catch-all dipasang.
 1. **Hapus site default bawaan Debian/Ubuntu**: `sudo rm /etc/nginx/sites-enabled/default` (berkasnya di `sites-available` boleh dibiarkan). Bila tidak dihapus, `nginx -t` gagal dengan `a duplicate default server` (site bawaan juga memakai `default_server`).
 2. **IPv4 wajib; IPv6 mengikuti.** Catch-all harus ada untuk setiap alamat yang dipakai blok lain. Bila blok gate dan host dev memakai `listen [::]:443 ssl;` dan `listen [::]:80;`, buka juga komentar `listen [::]:80 default_server;` dan `listen [::]:443 ssl default_server;` di blok catch-all. Bila host tidak punya IPv6, biarkan semuanya terkomentar dan jangan buat record `AAAA`.
 3. Blok 443 memakai `ssl_reject_handshake on;` (nginx 1.19.4+): handshake TLS ke nama yang tidak dikenal ditolak tanpa sertifikat. Pada nginx lebih lama, hapus baris itu dan tambahkan `ssl_certificate` serta `ssl_certificate_key` sembarang (self-signed). Blok 80 dan 443 sama-sama `return 444` (koneksi ditutup tanpa jawaban) dan `access_log off`.
 
 **Dampak ke site lain di nginx yang sama:** (a) `duplicate default server` bila ada site lain yang sudah memakai `default_server` di port yang sama (hasil `nginx -T` di atas): hapus flag itu di sana, atau gabungkan catch-all dengan site tersebut. (b) Perilaku "server pertama jadi default" berubah: request dengan `Host` yang tidak cocok dengan `server_name` site mana pun (termasuk akses lewat IP polos, atau site lain yang `server_name`-nya tidak lengkap) tidak lagi jatuh ke site pertama, melainkan ditolak (handshake TLS ditolak di 443, koneksi ditutup di 80). Pastikan setiap site lain punya `server_name` yang benar sebelum reload, dan uji tiap domainnya.
+
+Setelah semua butir selesai (termasuk IPv6 bila dipakai): `sudo nginx -t && sudo systemctl reload nginx`.
 
 Cara memeriksa: `curl -sk --resolve acak.domainmu.com:443:127.0.0.1 https://acak.domainmu.com/` dari VPS harus gagal (handshake ditolak), dan `curl -s -H 'Host: 0-dev.domainmu.com' http://127.0.0.1/` harus menutup koneksi tanpa jawaban (`curl: (52) Empty reply from server`). `0-dev.domainmu.com` memang tidak cocok regex host dev, jadi ditangkap catch-all, bukan Gate.
 

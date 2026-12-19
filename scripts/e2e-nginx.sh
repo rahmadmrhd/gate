@@ -183,6 +183,10 @@ chk "map: awal" "$(mapcookie "gate_s=X; a=1; b=2")" "[a=1; b=2]"
 chk "map: tengah" "$(mapcookie "a=1; gate_s=X; b=2")" "[a=1; b=2]"
 chk "map: akhir" "$(mapcookie "a=1; b=2; gate_s=X")" "[a=1; b=2]"
 chk "map: tanpa spasi" "$(mapcookie "a=1;gate_s=X;b=2")" "[a=1;b=2]"
+chk "map: spasi sebelum =" "$(mapcookie "a=1; gate_s =X; b=2")" "[a=1; b=2]"
+chk "map: spasi sebelum =, awal" "$(mapcookie "gate_s =X; a=1")" "[a=1]"
+chk "map: spasi sebelum =, akhir" "$(mapcookie "a=1; gate_s  =X")" "[a=1]"
+chk "map: spasi sebelum =, hanya gate_s" "$(mapcookie "gate_s =X")" "[]"
 chk "map: nama mirip" "$(mapcookie "mygate_s=1; gate_s_x=2; a=3")" "[mygate_s=1; gate_s_x=2; a=3]"
 chk "map: nama mirip 2" "$(mapcookie "my_gate_s=1; xgate_s=2; gate_s=X; a=3")" "[my_gate_s=1; xgate_s=2; a=3]"
 chk "map: nama mirip + gate_s awal" "$(mapcookie "gate_s=X; xgate_s=2")" "[xgate_s=2]"
@@ -222,6 +226,27 @@ for i in $(seq 1 8); do
   [ -z "$(tmp_body_fds)" ] || { kill "$UPL" 2>/dev/null; fail "POST besar tanpa akses menulis body ke file sementara nginx"; }
 done
 kill "$UPL" 2>/dev/null || true; wait "$UPL" 2>/dev/null || true
+# GET dengan body (Content-Length maupun chunked) TANPA akses: juga 401 polos dan tidak ada file sementara.
+# Penjaga method saja tidak cukup: GET boleh membawa body. Penjaga $devgate_has_body menolaknya sebelum body dibaca.
+for mode in cl chunked; do
+  extra=()
+  [ "$mode" = chunked ] && extra=(-H 'Transfer-Encoding: chunked')
+  C=$(code -X GET -H "Host: $DEVH" -H 'Content-Type: application/octet-stream' "${extra[@]}" --data-binary 'x' "$U/upload")
+  [ "$C" = 401 ] || fail "GET+body ($mode) tanpa akses harus 401, dapat $C"
+  [ "$(curl -s -X GET -H "Host: $DEVH" "${extra[@]}" --data-binary 'x' "$U/upload")" = unauthorized ] || fail "badan 401 GET+body ($mode) harus 'unauthorized'"
+  curl -s -o /dev/null -X GET -H "Host: $DEVH" -H 'Content-Type: application/octet-stream' "${extra[@]}" --limit-rate 400k \
+    --data-binary "@$T/body2m.bin" "$U/upload" &
+  UPL=$!
+  for i in $(seq 1 8); do
+    sleep 0.25
+    [ -z "$(tmp_body_fds)" ] || { kill "$UPL" 2>/dev/null; fail "GET+body ($mode) tanpa akses menulis body ke file sementara nginx"; }
+  done
+  kill "$UPL" 2>/dev/null || true; wait "$UPL" 2>/dev/null || true
+done
+# Penukaran token GET biasa (tanpa body) tetap 302; upload sah dengan cookie tetap lolos (dicek di (e) dan kontrol positif).
+curl -s -D "$T/ex2.h" -o /dev/null -H "Host: $DEVH" "$U/?t=TOKENTIDAKDIKENAL"
+tr -d '\r' < "$T/ex2.h" | grep -q '^HTTP/[0-9.]* 401' || fail "token tak dikenal tanpa body harus 401 polos"
+
 curl -s -o /dev/null -X POST -H "Host: $DEVH" -H "Cookie: $ACCESS" -H 'Content-Type: application/octet-stream' --limit-rate 400k \
   --data-binary "@$T/body2m.bin" "$U/upload" &
 UPL=$!

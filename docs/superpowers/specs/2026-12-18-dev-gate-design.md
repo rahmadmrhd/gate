@@ -102,8 +102,11 @@ Tugasnya:
   token_used_at IS NULL`), `revoked_at`. Waktu disimpan sebagai UTC unix detik.
 - `sessions`: `id` (acak, hanya hash disimpan), `link_id`, `expires_at`.
 - `project_ports`: `project` (unik), `port` (unik); port tetap per project (lihat "Port tetap per project").
-- `project_listen_ports`: `project` (kunci), `port` (tidak unik); port listen terakhir yang sah dan BEDA dari
-  port tetap, dicatat saat app mengabaikan env `PORT` (lihat "Putaran perbaikan 2", butir 1).
+- `project_listen_history`: `project` + `port` (kunci gabungan, port tidak unik antar project), `seen` (urutan
+  per project); maksimum 8 port terbaru per project. Isinya port listen sah yang BEDA dari port tetap, dicatat
+  saat app mengabaikan env `PORT` (lihat "Putaran perbaikan 2", butir 1, dan "Putaran perbaikan 3", butir 2).
+  Menggantikan tabel lama `project_listen_ports` (satu port per project); `store.Open` memigrasikan isinya
+  dan membuang tabel lama (idempoten).
 - Token adalah string acak, **bukan** HMAC, karena pencabutan butuh database.
 
 ### Aturan akses
@@ -242,9 +245,10 @@ Tugasnya:
 #### Putaran perbaikan 2 (2026-12-18; keputusan implementer atas temuan review yang dikonfirmasi dua reviewer, bukan dari pemilik)
 
 1. **"Cabut semua akses" tepat sasaran.** App boleh mengabaikan env `PORT` dan listen di port lain, dan
-   link dibuat untuk port listen itu. Runner mencatat port listen sah terakhir yang BEDA dari port tetap
-   ke `project_listen_ports` (hanya saat berubah). Saat project stopped/exited, `/api/folders` mengirim
-   `ports` = port tetap + port listen terakhir (tanpa duplikat) dan UI mencabut semuanya; saat
+   link dibuat untuk port listen itu. Runner mencatat port listen sah yang BEDA dari port tetap ke
+   `project_listen_history` (hanya saat belum tercatat; diubah di putaran 3, butir 2: beberapa port, bukan
+   satu). Saat project stopped/exited, `/api/folders` mengirim
+   `ports` = port tetap + port listen yang tercatat (tanpa duplikat) dan UI mencabut semuanya; saat
    running/starting/blocked `ports` hanya port yang sedang dipakai. Tetap per-port, bukan per-folder:
    hanya port milik project itu yang dicabut. Nilai lama tidak dihapus saat app kembali ke port tetap,
    supaya link di port lama tetap bisa dicabut.
@@ -254,15 +258,17 @@ Tugasnya:
 3. **Scan tidak basi.** `discover.Scan` hanya mengembalikan hasil pemindaian yang DIMULAI setelah
    panggilan: bila ada pemindaian berjalan, pemanggil ikut pemindaian berikutnya (dibagi dengan pemanggil
    lain yang datang sebelum ia mulai). Restart tidak lagi mendapat `ErrPortInUse` palsu.
-4. **Pipa log ditutup sekali.** Saat project exited, runner menunggu sisa log paling lama 1 detik SEKALI
-   lalu menutup ujung baca pipa; poll berikutnya tidak menunggu lagi (proses yang lepas grup lewat
-   `setsid` tapi masih memegang stdout tidak memperlambat status).
+4. **Menunggu pipa log hanya sekali.** Saat project exited, runner menunggu sisa log paling lama 1 detik
+   SEKALI; poll berikutnya tidak menunggu lagi (proses yang lepas grup lewat `setsid` tapi masih memegang
+   stdout tidak memperlambat status). Diubah di putaran 3, butir 6: ujung baca pipa TIDAK lagi ditutup di
+   sini (menutupnya membuat proses lepas itu mati kena SIGPIPE).
 5. **Shutdown tidak bisa disusul Start.** `StopAll` menandai runner `closed` di bawah kunci Start;
    Start/Restart sesudahnya mengembalikan `ErrClosed` (HTTP 503).
 6. **Body besar tanpa akses tidak menyentuh disk.** Diuji di nginx 1.28: tanpa penjaga, POST besar tanpa
    cookie ditulis penuh ke file sementara sebelum 401 (`client_max_body_size` kecil di `@exchange` dan
    `proxy_pass_request_body off` tidak mencegahnya). Perbaikan: `@exchange` membalas `401` polos untuk
-   method selain GET/HEAD lewat `return` (fase rewrite, sebelum body dibaca); `limit_conn` 200 per IP di
+   method selain GET/HEAD lewat `return` (fase rewrite, sebelum body dibaca; GET/HEAD dengan body ditutup
+   di putaran 3, butir 1); `limit_conn` 200 per IP di
    blok host dev. Diuji di `scripts/e2e-nginx.sh` lewat `/proc/<worker>/fd` (dengan kontrol positif).
 7. **Cookie `gate_s` ganda.** Komentar nginx dibetulkan (browser BISA mengirim lebih dari satu). Go
    menolak (401) di `/_auth` dan `/exchange` bila header Cookie mentah memuat lebih dari satu cookie
@@ -290,6 +296,43 @@ Tugasnya:
 14. **Slot argon2 terpisah.** `CheckPassword` (pemilik yang sudah login) punya slot sendiri (1), terpisah
     dari slot Login publik (2), supaya banjir login tidak memblokir pemilik.
 15. **Dokumen** disesuaikan (bagian ini, bagian nginx di atas, `docs/INSTALL.md`, `docs/e2e-checklist.md`).
+
+#### Putaran perbaikan 3 (2026-12-19; temuan review yang sudah diverifikasi dua reviewer; dikerjakan implementer, bukan keputusan baru pemilik)
+
+1. **GET/HEAD dengan body tanpa akses tidak menyentuh disk.** Penjaga method di `@exchange` tidak menutup
+   GET yang membawa body. Perbaikan di `deploy/nginx.conf.example`: `map "$http_content_length$http_transfer_encoding"
+   $devgate_has_body` (kosong atau `0` = tanpa body, selain itu = ada body) di level `http`; `@exchange`
+   memakai `if ($devgate_has_body) { ...; return 401 "unauthorized"; }` di samping penjaga method (header
+   `add_header` sama persis) dan `client_max_body_size 1`. Penukaran token GET biasa tetap `302`; upload sah
+   dengan cookie lewat `location /` dan tidak terpengaruh. **Batasan diketahui:** HTTP/2 yang membawa body
+   tanpa `Content-Length` tidak terlihat oleh map; body itu jatuh ke `client_max_body_size 1` dan dijawab
+   `413` (bukan `401` polos), tetapi tetap tidak ditulis ke disk. Diuji di `scripts/e2e-nginx.sh` (tes (f):
+   GET+`Content-Length` dan GET+chunked, 401 polos, tanpa file sementara).
+2. **Beberapa port listen per project.** Tabel `project_listen_ports` (satu port) diganti
+   `project_listen_history` (kunci project+port, maksimum 8 terbaru per project, `store.MaxListenPorts`);
+   `Runner.PortsOf` mengembalikan port tetap lalu semua port listen (terbaru dulu, tanpa duplikat). Runner
+   mencatat semua listener loopback sah milik grup, bukan hanya yang pertama. Galat DB saat membaca/mencatat
+   dicatat lewat `slog.Warn` (pencatatan yang gagal diulang pada poll berikutnya). Migrasi DB lama otomatis
+   di `store.Open`.
+3. **Nama cookie dengan spasi.** `gate_s =nilai` dibaca `net/http` sebagai `gate_s`, tetapi lolos penghitung
+   duplikat dan map nginx. Go kini men-`TrimSpace` nama setelah memisah di `=`; map nginx memakai pola
+   `gate_s\s*=` (tiga baris). Diuji di unit test dan `scripts/e2e-nginx.sh` (kasus map).
+4. **Pemeriksaan token dibatasi.** Paling banyak 4 parameter `t` berbentuk token (`maxTokenChecks`) yang
+   diperiksa ke DB per request; selebihnya diabaikan (dianggap parameter app dev, bukan token Gate), supaya
+   satu URL berisi ratusan `t=` tidak memicu ratusan query. Semua `t` tetap dibuang dari URL redirect.
+5. **Galat DB pada `KnownToken` tidak meloloskan request.** `links.Service.KnownToken` dan antarmuka
+   `accessService` kini mengembalikan `(bool, error)`. Galat membuat `/_auth` dan `/exchange` menjawab `401`
+   polos (dicatat `slog.Warn`), bukan menganggap `t` sebagai parameter app. Komentar lama ("galat dianggap
+   tidak dikenal") dibetulkan.
+6. **Pipa log tidak lagi membunuh proses lepas.** `finishLog` hanya menunggu sisa log sekali dan TIDAK
+   menutup ujung baca pipa. Goroutine penguras di `Start` terus menguras ke ring log sampai semua penulis
+   menutup pipa (EOF); ia dihentikan lewat `closeLog` saat `Stop` dan saat `Start` ulang project yang sama
+   (ujung baca lama dilepas), sehingga tidak bocor. Proses yang lepas grup (`setsid`) dan masih memegang
+   stdout kini bertahan selama project belum di-Stop/Start ulang; `Stop` tetap membuatnya mati kena SIGPIPE
+   pada tulisan berikutnya (disengaja: project memang dihentikan).
+
+**Sengaja tidak dikerjakan (menunggu pemilik):** filter cabut-akses supaya "Cabut semua akses" tidak memutus
+project lain yang kebetulan memakai port yang sama (port listen tidak unik antar project).
 
 **Masih terbuka (menunggu keputusan pemilik; sengaja tidak dikerjakan):** (a) port tetap yang
 terblokir tetapi sedang dipakai proses lain tetap `ErrPortInUse` (tes

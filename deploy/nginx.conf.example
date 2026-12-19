@@ -22,12 +22,24 @@ map $http_upgrade $devgate_connection_upgrade {
     ''      close;
 }
 
+# Penanda request yang membawa body: Content-Length bukan kosong/0, atau ada Transfer-Encoding
+# (chunked). Dipakai penjaga di @exchange: GET/HEAD dengan body tanpa akses ditolak SEBELUM
+# nginx menulis body ke file sementara. HTTP/2 tanpa Content-Length tetapi dengan body tidak
+# terlihat di sini; body-nya jatuh ke `client_max_body_size 1` di @exchange (dibalas 413).
+map "$http_content_length$http_transfer_encoding" $devgate_has_body {
+    default 1;
+    ""      0;
+    "0"     0;
+}
+
 # Buang cookie akses Gate dari header Cookie sebelum diteruskan ke app dev, supaya
 # kode app dev (atau pihak yang bisa membaca request-nya) tidak pernah melihat
 # kredensial Gate. Subrequest /_auth dan @exchange tetap menerima Cookie asli.
 #
 # PENTING: nama `gate_s` di bawah harus sama dengan `access_cookie` di
 # /etc/devgate/config.json. Bila nilainya diubah, ganti `gate_s` di tiga baris regex ini.
+# Spasi antara nama dan `=` (`gate_s =x`) ikut dikenali lewat `\s*=`: sebagian server (Go, dll.)
+# membuang spasi itu saat membaca nama cookie, jadi map harus ikut membuangnya.
 # Kasus: hanya gate_s -> kosong (header Cookie tidak dikirim); di awal; di tengah atau
 # di akhir. Pemisah `; ` antar cookie lain dipertahankan. Nama mirip (`mygate_s`,
 # `gate_s_x`) tidak ikut terhapus. Batasan: hanya kemunculan PERTAMA yang dibuang, dan
@@ -37,9 +49,9 @@ map $http_upgrade $devgate_connection_upgrade {
 # ke app dev dan kemunculan kedua tidak bisa bocor.
 map $http_cookie $devgate_upstream_cookie {
     default                                          $http_cookie;
-    "~^gate_s=[^;]*$"                                "";
-    "~^gate_s=[^;]*;\s*(.*)$"                        "$1";
-    "~^(.*?);\s*gate_s=[^;]*((?:;.*)?)$"             "$1$2";
+    "~^gate_s\s*=[^;]*$"                             "";
+    "~^gate_s\s*=[^;]*;\s*(.*)$"                     "$1";
+    "~^(.*?);\s*gate_s\s*=[^;]*((?:;.*)?)$"          "$1$2";
 }
 
 # Redirect HTTP (80) ke HTTPS untuk gate dan host dev.
@@ -189,6 +201,17 @@ server {
         # (diuji). `return` berjalan di fase rewrite, sebelum body dibaca. Isi dan header dibuat sama
         # dengan 401 polos dari auth service; `add_header` diulang karena blok `if` memutus warisan.
         if ($request_method !~ ^(GET|HEAD)$) {
+            add_header Cache-Control "no-store" always;
+            add_header X-Content-Type-Options "nosniff" always;
+            add_header Cloudflare-CDN-Cache-Control "no-store" always;
+            return 401 "unauthorized";
+        }
+
+        # GET/HEAD yang membawa body (Content-Length > 0, chunked) juga ditolak sekarang: tanpa ini
+        # body-nya tetap ditulis ke file sementara walau method-nya GET. `client_max_body_size 1`
+        # menjadi jaring terakhir untuk HTTP/2 tanpa Content-Length (dibalas 413, bukan ditulis ke disk).
+        client_max_body_size 1;
+        if ($devgate_has_body) {
             add_header Cache-Control "no-store" always;
             add_header X-Content-Type-Options "nosniff" always;
             add_header Cloudflare-CDN-Cache-Control "no-store" always;

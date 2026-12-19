@@ -192,3 +192,98 @@ const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 		t.Fatalf("refreshFresh gagal: %v\n%s", err, out)
 	}
 }
+
+// Putaran 15, H2: refresh KEDUA (yang dibuat refreshFresh sendiri) yang menggantung juga dilepas: poll berikutnya
+// memulai refresh baru, dan hasil/galat refresh macet yang terlambat tidak menimpa apa pun.
+func TestUIRefreshFreshReleasesStuckSecondRefresh(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node tidak ada")
+	}
+	b, err := uiFS.ReadFile("ui/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := "const REFRESH_WAIT_MS = 30;\n" + `
+let loads = 0; const hang = new Set([1]); const ctl = {}; const applied = []; const errors = [];
+function loadAll() {
+  const n = ++loads;
+  if (hang.has(n)) return new Promise((res, rej) => { ctl[n] = { res, rej }; });
+  return Promise.resolve({ id: n });
+}
+function applyRefresh(d) { applied.push(d.id); }
+function onRefreshError(e) { errors.push(e.message); }
+` + block(t, string(b), "refresh-logic") + `
+const assert = require('assert');
+const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
+(async () => {
+  await refreshFresh();                        // tanpa refresh berjalan: refresh baru (#1) menggantung
+  assert.strictEqual(loads, 1);
+  assert.strictEqual(refreshing, null, 'refresh macet harus dilepas setelah batas tunggu');
+  refresh();                                   // poll berikutnya: refresh BARU, bukan ikut menunggu yang macet
+  assert.strictEqual(loads, 2, 'poll berikutnya harus memulai refresh baru');
+  await tick();
+  assert.deepStrictEqual(applied, [2]);
+  ctl[1].rej(new Error('galat macet'));        // galat refresh macet yang terlambat
+  await tick();
+  assert.deepStrictEqual(errors, [], 'galat refresh macet tidak boleh menimpa pesan');
+  assert.deepStrictEqual(applied, [2]);
+
+  // Galat/hasil refresh macet yang tiba SEBELUM ada refresh baru (nomor urut belum dinaikkan oleh refresh()) juga
+  // harus diabaikan: itu tugas releaseRefresh.
+  hang.add(3); hang.add(4);
+  await refreshFresh();                        // #3 menggantung lalu dilepas
+  assert.strictEqual(loads, 3);
+  ctl[3].rej(new Error('galat macet #3'));
+  await tick();
+  assert.deepStrictEqual(errors, [], 'galat refresh macet (tanpa refresh baru) harus diabaikan');
+  await refreshFresh();                        // #4 menggantung lalu dilepas
+  ctl[4].res({ id: 4 });
+  await tick();
+  assert.deepStrictEqual(applied, [2], 'hasil refresh macet (tanpa refresh baru) harus diabaikan');
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	if out, err := exec.Command(node, "-e", js).CombinedOutput(); err != nil {
+		t.Fatalf("refresh kedua gagal: %v\n%s", err, out)
+	}
+}
+
+// Putaran 15, H2: dua refreshFresh serentak menunggu refresh lama yang sama; yang kedua tidak boleh melepas refresh
+// baru milik yang pertama (guard `refreshing === p` di releaseRefresh).
+func TestUIRefreshFreshConcurrentCallersShareNewRefresh(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node tidak ada")
+	}
+	b, err := uiFS.ReadFile("ui/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	js := "const REFRESH_WAIT_MS = 30;\n" + `
+let loads = 0; const hang = new Set([1, 2]); const ctl = {};
+function loadAll() {
+  const n = ++loads;
+  if (hang.has(n)) return new Promise((res, rej) => { ctl[n] = { res, rej }; });
+  return Promise.resolve({ id: n });
+}
+function applyRefresh() {}
+function onRefreshError() {}
+` + block(t, string(b), "refresh-logic") + `
+const assert = require('assert');
+const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
+(async () => {
+  refresh();                                   // A (#1) menggantung
+  const f1 = refreshFresh(), f2 = refreshFresh();
+  ctl[1].res({ id: 1 });                       // A selesai: kedua pemanggil lanjut
+  await tick();
+  assert.strictEqual(loads, 2, 'kedua pemanggil harus berbagi refresh baru B (#2), bukan membuat #3');
+  assert.notStrictEqual(refreshing, null, 'refresh B milik pemanggil pertama tidak boleh dilepas pemanggil kedua');
+  await Promise.all([f1, f2]);                 // B menggantung -> dilepas setelah batas tunggu
+  assert.strictEqual(loads, 2);
+  assert.strictEqual(refreshing, null);
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	if out, err := exec.Command(node, "-e", js).CombinedOutput(); err != nil {
+		t.Fatalf("pemanggil serentak gagal: %v\n%s", err, out)
+	}
+}

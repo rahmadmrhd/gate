@@ -650,7 +650,8 @@ func (r *Runner) terminate(ctx context.Context, p *proc) error {
 	if p.finished() {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.stopGrace+killWait+time.Second) // = MaxStopDuration bila stopGrace bawaan
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.stopGrace+killWait+time.Second)
+	// Batas terminate = 9 dtk bila stopGrace bawaan; MaxStopDuration (11 dtk) = batas ini + logSettle (closeLog) + margin 1 dtk.
 	defer cancel()
 	pg := int(p.pgid.Load())
 

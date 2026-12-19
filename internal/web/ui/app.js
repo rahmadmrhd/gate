@@ -123,17 +123,29 @@ function refresh() {
 
 const within = (p) => Promise.race([p, new Promise((resolve) => setTimeout(resolve, REFRESH_WAIT_MS))]);
 
+// Lepaskan refresh p yang menggantung melewati batas tunggu: poll berikutnya memulai refresh baru (bukan ikut
+// menunggu promise macet), dan nomor urut dinaikkan sehingga hasil DAN galat p yang terlambat diabaikan (galat
+// macet tak boleh menimpa pesan aksi yang sudah sukses). No-op bila p sudah selesai atau sudah digantikan.
+function releaseRefresh(p) {
+  if (refreshing === p) {
+    refreshing = null;
+    refreshSeq++;
+  }
+}
+
 // Muat data yang pasti diambil SESUDAH pemanggil mengubah sesuatu: tunggu refresh yang sedang jalan (data-nya
 // bisa lebih lama dari perubahan), lalu refresh baru. Tanpa refresh yang sedang jalan hanya satu refresh.
 // Tidak pernah menolak (refresh menangkap galatnya) dan tidak menunggu lebih dari REFRESH_WAIT_MS per langkah.
-// Bila refresh lama masih menggantung setelah batas tunggu, ia dilepas supaya refresh berikutnya benar-benar baru.
+// Refresh lama DAN refresh barunya sendiri dilepas (releaseRefresh) bila masih menggantung setelah batas tunggu.
 async function refreshFresh() {
   const cur = refreshing;
   if (cur) {
     await within(cur);
-    if (refreshing === cur) refreshing = null;
+    releaseRefresh(cur);
   }
-  await within(refresh());
+  const next = refresh();
+  await within(next);
+  releaseRefresh(next);
 }
 // END refresh-logic
 

@@ -504,3 +504,20 @@ func TestStatusAllWithDoesNotScan(t *testing.T) {
 		t.Fatalf("galat pindai: %+v", all["p"])
 	}
 }
+
+// Putaran 17, Q2: CommandID tanpa pindai port.
+func TestCommandIDNeedsNoScan(t *testing.T) {
+	var calls atomic.Int32
+	r, _, _ := newTest(t, 4)
+	r.scan = func(context.Context) ([]discover.Listener, error) { calls.Add(1); return nil, nil }
+	if got := r.CommandID("tak-ada"); got != "" {
+		t.Fatalf("project tak dikenal: %q", got)
+	}
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30", "custom:7"); err != nil {
+		t.Fatal(err)
+	}
+	calls.Store(0)
+	if got := r.CommandID("p"); got != "custom:7" || calls.Load() != 0 {
+		t.Fatalf("CommandID=%q scan=%d", got, calls.Load())
+	}
+}

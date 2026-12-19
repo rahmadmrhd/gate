@@ -31,6 +31,7 @@ type fakeRunner struct {
 	listen  map[string]int // satu port listen tersimpan (PortsOf)
 	err     error
 	statusN int                 // jumlah panggilan Status
+	cmdIDN  int                 // jumlah panggilan CommandID
 	allN    int                 // jumlah panggilan StatusAllWith
 	allLs   []discover.Listener // snapshot listener yang diteruskan ke StatusAllWith
 	allErr  error
@@ -67,6 +68,12 @@ func (f *fakeRunner) Status(_ context.Context, p string) runner.Status {
 		return st
 	}
 	return runner.Status{Project: p, State: runner.StateStopped}
+}
+func (f *fakeRunner) CommandID(p string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cmdIDN++
+	return f.status[p].CommandID
 }
 func (f *fakeRunner) StatusAllWith(ls []discover.Listener, scanErr error) map[string]runner.Status {
 	f.mu.Lock()
@@ -637,6 +644,10 @@ func TestRestartWithoutBodyUsesRunningCommand(t *testing.T) {
 	if got.op != "restart" || got.commandID != cid || got.shell != "echo hi" || len(got.argv) != 0 {
 		t.Fatalf("restart harus memakai perintah yang sedang jalan: %+v", got)
 	}
+	// Q2: ID perintah dibaca tanpa Status (tanpa pindai `ss`).
+	if e.run.cmdIDN != 1 || e.run.statusN != 0 {
+		t.Fatalf("CommandID=%d Status=%d, harus 1/0", e.run.cmdIDN, e.run.statusN)
+	}
 	// commandId eksplisit tetap dihormati dan divalidasi.
 	if w := e.json("POST", "/api/folders/app/restart", `{"commandId":"npm:dev"}`, c); w.Code != 200 {
 		t.Fatalf("%d %s", w.Code, w.Body)
@@ -931,17 +942,21 @@ func TestSecondPortOfRunningProjectShownAsOpenableRow(t *testing.T) {
 func TestStoppedProjectSkipsPortsInUseByOthers(t *testing.T) {
 	e := newGate(t)
 	c := e.login(t)
-	for _, n := range []string{"mati", "habis", "semua", "jalan", "baru"} {
+	for _, n := range []string{"mati", "habis", "semua", "jalan", "baru", "tengah"} {
 		e.mkProject(t, n)
 	}
 	e.run.ports["mati"], e.run.listen["mati"] = 3002, 3010 // 3010 dipakai project lain
 	e.run.status["habis"] = runner.Status{Project: "habis", State: runner.StateExited}
-	e.run.ports["habis"], e.run.listen["habis"] = 3020, 3021 // port tetap 3020 dipakai orang lain
-	e.run.ports["semua"], e.run.listen["semua"] = 3030, 3031 // keduanya dipakai
+	e.run.ports["habis"], e.run.listen["habis"] = 3020, 3021   // 3020 listen di 0.0.0.0: bukan baris manual, TIDAK dilewati (K3)
+	e.run.ports["tengah"], e.run.listen["tengah"] = 3060, 3061 // 3060: dua soket, yang pertama tanpa nama (Q5); 3061 hanya ::1
+	e.run.ports["semua"], e.run.listen["semua"] = 3030, 3031   // keduanya dipakai
 	e.run.status["jalan"] = runner.Status{Project: "jalan", State: runner.StateRunning, Port: 3040}
 	e.scan = []discover.Listener{
 		{Port: 3010, Addr: "127.0.0.1", PID: 7, Project: "/x/lain"},
-		{Port: 3020, Addr: "0.0.0.0", PID: 8}, // cwd tak terbaca
+		{Port: 3020, Addr: "0.0.0.0", PID: 8},    // cwd tak terbaca; bukan loopback IPv4
+		{Port: 3060, Addr: "127.0.0.1", PID: 11}, // cwd tak terbaca
+		{Port: 3060, Addr: "127.0.0.1", PID: 12, Project: "/x/nama"},
+		{Port: 3061, Addr: "::1", PID: 13, Project: "/x/lain"},
 		{Port: 3030, Addr: "127.0.0.1", PID: 9, Project: "/x/lain"},
 		{Port: 3031, Addr: "127.0.0.1", PID: 9, Project: "/x/lain"},
 		{Port: 3040, Addr: "127.0.0.1", PID: 10, Project: "/x/jalan"},
@@ -984,7 +999,8 @@ func TestStoppedProjectSkipsPortsInUseByOthers(t *testing.T) {
 		}
 	}
 	chk("mati", 3002, []int{3002}, map[int]string{3010: "lain"})
-	chk("habis", 3020, []int{3021}, map[int]string{3020: "(tanpa nama)"})
+	chk("habis", 3020, []int{3020, 3021}, map[int]string{})
+	chk("tengah", 3060, []int{3061}, map[int]string{3060: "nama"})
 	chk("semua", 3030, []int{}, map[int]string{3030: "lain", 3031: "lain"})
 	chk("jalan", 3040, []int{3040}, map[int]string{})
 	chk("baru", 0, []int{}, map[int]string{})

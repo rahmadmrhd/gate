@@ -3,6 +3,8 @@ package links
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -416,5 +418,31 @@ func TestExchangeReusesSessionOfSameLink(t *testing.T) {
 	}
 	if _, _, err := svc.ExchangeWithSession(ctx, 3000, tok, sid); !errors.Is(err, ErrDenied) {
 		t.Fatalf("link dicabut: %v", err)
+	}
+}
+
+// Putaran 17, K4: RevokeProject mencocokkan jalur folder dan jalur nyatanya (symlink); project lain di port yang
+// sama tidak tersentuh.
+func TestRevokeProjectMatchesRealPathAndLeavesOthers(t *testing.T) {
+	svc, env := newSvc(t)
+	real := t.TempDir()
+	link := filepath.Join(t.TempDir(), "via-symlink")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skip("symlink tidak didukung")
+	}
+	env.set(3000, real) // cwd proses = jalur nyata
+	_, lA, err := svc.CreateShare(ctx, 3000, "A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	env.set(3000, "/home/dev/app-b")
+	_, lB, _ := svc.CreateShare(ctx, 3000, "B")
+	n, err := svc.RevokeProject(ctx, 3000, link) // dir project dilihat lewat symlink
+	if err != nil || n != 1 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	ls, _ := svc.ListShare(ctx)
+	if len(ls) != 1 || ls[0].ID != lB.ID || ls[0].ID == lA.ID {
+		t.Fatalf("hanya B yang tersisa: %+v", ls)
 	}
 }

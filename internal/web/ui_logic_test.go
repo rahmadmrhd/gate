@@ -54,8 +54,14 @@ assert.deepStrictEqual(revokePortsOf(3002, [], []), [3002]);
 assert.deepStrictEqual(revokePortsOf(3002, undefined, undefined), [3002]);
 assert.deepStrictEqual(revokePortsOf(3030, [], [{ port: 3030, by: 'lain' }]), []);
 assert.deepStrictEqual(revokePortsOf(0, [], []), []);
+// K4: tombol di baris project mengirim nama folder (hanya link project itu); baris manual mengirim {}.
+assert.deepStrictEqual(revokeBody('app-a'), { project: 'app-a' });
+assert.deepStrictEqual(revokeBody(undefined), {});
+assert.deepStrictEqual(revokeBody(''), {});
+assert.strictEqual(revokeConfirmText([5173], [], 'app-a'), 'Cabut semua akses ke port 5173 (hanya link project app-a)?');
+assert.strictEqual(revokeConfirmText([5173], []), 'Cabut semua akses ke port 5173?');
 `
-	cmd := exec.Command(node, "-e", js)
+	cmd := exec.Command(node, "-e", guardJS(js))
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("logika UI gagal: %v\n%s", err, out)
 	}
@@ -98,7 +104,7 @@ const mk = (ok, json) => { globalThis.fetch = async () => ({ ok, status: ok ? 20
   await assert.rejects(api('GET', '/x'), /batas waktu 8 detik/);
 })().catch((e) => { console.error(e); process.exit(1); });
 `
-	if out, err := exec.Command(node, "-e", js).CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, "-e", guardJS(js)).CombinedOutput(); err != nil {
 		t.Fatalf("api() gagal: %v\n%s", err, out)
 	}
 }
@@ -144,15 +150,16 @@ func TestUIRefreshFreshReleasesStaleRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	js := "const REFRESH_WAIT_MS = 30;\n" + `
-let loads = 0; const hang = new Set([1, 3, 4]); const ctl = {}; const applied = []; const errors = [];
+let loads = 0; const hang = new Set([1, 3, 4]); const ctl = {}; const applied = [];
 function loadAll() {
   const n = ++loads;
   if (hang.has(n)) return new Promise((res, rej) => { ctl[n] = { res, rej }; });
   return Promise.resolve({ id: n });
 }
 function applyRefresh(d) { applied.push(d.id); }
-function onRefreshError(e) { errors.push(e.message); }
-` + block(t, string(b), "refresh-logic") + `
+const errors = []; const msgEl = { set textContent(v) { if (v) errors.push(v); }, get textContent() { return ''; } };
+const $ = () => msgEl; let loggedOut = 0; function showLogin() { loggedOut++; abandonRefreshes(); }
+` + block(t, string(b), "msg-logic") + block(t, string(b), "refresh-logic") + `
 const assert = require('assert');
 const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 (async () => {
@@ -188,7 +195,7 @@ const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
   assert.strictEqual(loads, before + 1);
 })().catch((e) => { console.error(e); process.exit(1); });
 `
-	if out, err := exec.Command(node, "-e", js).CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, "-e", guardJS(js)).CombinedOutput(); err != nil {
 		t.Fatalf("refreshFresh gagal: %v\n%s", err, out)
 	}
 }
@@ -205,15 +212,16 @@ func TestUIRefreshFreshReleasesStuckSecondRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	js := "const REFRESH_WAIT_MS = 30;\n" + `
-let loads = 0; const hang = new Set([1]); const ctl = {}; const applied = []; const errors = [];
+let loads = 0; const hang = new Set([1]); const ctl = {}; const applied = [];
 function loadAll() {
   const n = ++loads;
   if (hang.has(n)) return new Promise((res, rej) => { ctl[n] = { res, rej }; });
   return Promise.resolve({ id: n });
 }
 function applyRefresh(d) { applied.push(d.id); }
-function onRefreshError(e) { errors.push(e.message); }
-` + block(t, string(b), "refresh-logic") + `
+const errors = []; const msgEl = { set textContent(v) { if (v) errors.push(v); }, get textContent() { return ''; } };
+const $ = () => msgEl; let loggedOut = 0; function showLogin() { loggedOut++; abandonRefreshes(); }
+` + block(t, string(b), "msg-logic") + block(t, string(b), "refresh-logic") + `
 const assert = require('assert');
 const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 (async () => {
@@ -243,7 +251,7 @@ const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
   assert.deepStrictEqual(applied, [2], 'hasil refresh macet (tanpa refresh baru) harus diabaikan');
 })().catch((e) => { console.error(e); process.exit(1); });
 `
-	if out, err := exec.Command(node, "-e", js).CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, "-e", guardJS(js)).CombinedOutput(); err != nil {
 		t.Fatalf("refresh kedua gagal: %v\n%s", err, out)
 	}
 }
@@ -267,8 +275,9 @@ function loadAll() {
   return Promise.resolve({ id: n });
 }
 function applyRefresh() {}
-function onRefreshError() {}
-` + block(t, string(b), "refresh-logic") + `
+const errors = []; const msgEl = { set textContent(v) { if (v) errors.push(v); }, get textContent() { return ''; } };
+const $ = () => msgEl; let loggedOut = 0; function showLogin() { loggedOut++; abandonRefreshes(); }
+` + block(t, string(b), "msg-logic") + block(t, string(b), "refresh-logic") + `
 const assert = require('assert');
 const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 (async () => {
@@ -283,7 +292,216 @@ const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
   assert.strictEqual(refreshing, null);
 })().catch((e) => { console.error(e); process.exit(1); });
 `
-	if out, err := exec.Command(node, "-e", js).CombinedOutput(); err != nil {
+	if out, err := exec.Command(node, "-e", guardJS(js)).CombinedOutput(); err != nil {
 		t.Fatalf("pemanggil serentak gagal: %v\n%s", err, out)
 	}
+}
+
+// guardJS membungkus skrip node supaya skrip yang berhenti diam-diam (promise tak pernah selesai, node keluar 0)
+// dihitung GAGAL: tes wajib mencapai akhir.
+func guardJS(js string) string {
+	pre := "let __done = false; process.on('exit', (c) => { if (!__done && c === 0) { console.error('skrip berhenti sebelum selesai'); process.exitCode = 1; } });\n"
+	if strings.Contains(js, "})().catch(") {
+		return pre + strings.Replace(js, "})().catch(", "})().then(() => { __done = true; }).catch(", 1)
+	}
+	return pre + js + "\n__done = true;\n"
+}
+
+// runNode menjalankan skrip node dan menggagalkan tes dengan keluarannya.
+func runNode(t *testing.T, js string) {
+	t.Helper()
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node tidak ada")
+	}
+	if out, err := exec.Command(node, "-e", guardJS(js)).CombinedOutput(); err != nil {
+		t.Fatalf("logika UI gagal: %v\n%s", err, out)
+	}
+}
+
+func appJS(t *testing.T) string {
+	t.Helper()
+	b, err := uiFS.ReadFile("ui/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+// Putaran 16, P3: respons "Buat link" yang tiba sesudah dialog ditutup/berganti tidak menampilkan URL di dialog
+// yang sekarang; tombol mati selama request (klik ganda tidak membuat dua link).
+func TestUIShareDialogIgnoresLateResponseAndDoubleClick(t *testing.T) {
+	js := block(t, appJS(t), "share-logic") + `
+const assert = require('assert');
+(async () => {
+  let btn = false, shown = [], late = 0, fails = [], calls = 0; const pend = [];
+  const ui = { busy: () => btn, setBusy: (b) => { btn = b; }, show: (u) => shown.push(u), late: () => late++, fail: (e) => fails.push(e.message) };
+  const call = () => { calls++; return new Promise((res, rej) => pend.push({ res, rej })); };
+
+  // 1) Klik ganda: request kedua ditolak selama yang pertama berjalan.
+  shareOpened();
+  const a = runShareCreate(call, ui); const a2 = runShareCreate(call, ui);
+  assert.strictEqual(calls, 1, 'klik ganda tidak boleh membuat request kedua');
+  await a2;
+  assert.strictEqual(btn, true);
+  pend[0].res({ url: 'URL-A' }); await a;
+  assert.deepStrictEqual(shown, ['URL-A']); assert.strictEqual(btn, false);
+
+  // 2) Dialog A ditutup sebelum respons tiba, dialog B dibuka dan membuat link sendiri: respons A yang terlambat
+  //    tidak boleh menampilkan URL-nya di B dan tidak boleh menyalakan lagi tombol B yang sedang bekerja.
+  shown = []; shareOpened();
+  const b = runShareCreate(call, ui);          // pend[1] (A)
+  shareClosed(); shareOpened(); btn = false;   // tutup A, buka B (openShare mengaktifkan tombol)
+  const b2 = runShareCreate(call, ui);         // pend[2] (B), tombol mati
+  assert.strictEqual(btn, true);
+  pend[1].res({ url: 'URL-A2' }); await b;
+  assert.deepStrictEqual(shown, [], 'URL project lain tidak boleh tampil');
+  assert.strictEqual(late, 1);
+  assert.strictEqual(btn, true, 'respons A yang terlambat tidak boleh menyalakan lagi tombol B');
+  pend[2].res({ url: 'URL-B' }); await b2;
+  assert.deepStrictEqual(shown, ['URL-B']);
+  assert.strictEqual(btn, false);
+
+  // 3) Galat terlambat diabaikan; galat tepat waktu ditampilkan.
+  const c = runShareCreate(call, ui);          // pend[3]
+  shareClosed();
+  pend[3].rej(new Error('lambat')); await c;
+  assert.deepStrictEqual(fails, []);
+  shareOpened(); btn = false;                  // openShare mengaktifkan tombol lagi
+  const d = runShareCreate(call, ui);          // pend[4]
+  pend[4].rej(new Error('server mati')); await d;
+  assert.deepStrictEqual(fails, ['server mati']);
+  assert.strictEqual(btn, false);
+  // Respons tanpa url = galat.
+  const e = runShareCreate(call, ui);
+  pend[5].res({}); await e;
+  assert.deepStrictEqual(fails, ['server mati', 'respons server tidak valid']);
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	runNode(t, js)
+}
+
+// Putaran 16, P4: sesudah logout/401 poll yang masih jalan tidak membuka UI lagi, dan showLogin memanggil
+// abandonRefreshes.
+func TestUIShowLoginAbandonsRefreshes(t *testing.T) {
+	src := appJS(t)
+	m := regexp.MustCompile(`(?s)function showLogin\(\) \{(.*?)\n\}`).FindStringSubmatch(src)
+	if m == nil || !strings.Contains(m[1], "dropPendingUi()") {
+		t.Fatalf("showLogin harus memanggil dropPendingUi(): %v", m)
+	}
+	if !strings.Contains(block(t, src, "session-logic"), "abandonRefreshes()") {
+		t.Fatal("dropPendingUi harus memanggil abandonRefreshes()")
+	}
+	js := "const REFRESH_WAIT_MS = 30;\n" + `
+let loads = 0; const ctl = {}; const applied = [];
+function loadAll() { const n = ++loads; return new Promise((res, rej) => { ctl[n] = { res, rej }; }); }
+function applyRefresh(d) { applied.push(d.id); }
+const errors = []; const msgEl = { set textContent(v) { if (v) errors.push(v); }, get textContent() { return ''; } };
+const $ = () => msgEl; function showLogin() { abandonRefreshes(); }
+` + block(t, src, "msg-logic") + block(t, src, "refresh-logic") + `
+const assert = require('assert');
+const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
+(async () => {
+  refresh();                                   // poll berjalan
+  showLogin();                                 // logout saat poll masih jalan
+  assert.strictEqual(refreshing, null);
+  ctl[1].res({ id: 1 }); await tick();
+  assert.deepStrictEqual(applied, [], 'hasil poll lama tidak boleh membuka UI lagi');
+  refresh();                                   // poll baru setelah login ulang
+  ctl[2].res({ id: 2 }); await tick();
+  assert.deepStrictEqual(applied, [2]);
+  refresh(); showLogin();
+  ctl[3].rej(new Error('lama')); await tick();
+  assert.deepStrictEqual(errors, [], 'galat poll lama juga diabaikan');
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	runNode(t, js)
+}
+
+// Putaran 16, P7: galat poll hilang saat refresh sukses berikutnya; pesan aksi tidak ikut terhapus.
+func TestUIPollErrorClearsOnRecoveryButActionMessageStays(t *testing.T) {
+	src := appJS(t)
+	js := "const REFRESH_WAIT_MS = 30;\n" + `
+let fail = false; const applied = [];
+function loadAll() { return fail ? Promise.reject(new Error('jaringan putus')) : Promise.resolve({ id: applied.length + 1 }); }
+function applyRefresh(d) { applied.push(d.id); }
+const msgEl = { textContent: '' }; const $ = () => msgEl; function showLogin() {}
+` + block(t, src, "msg-logic") + block(t, src, "refresh-logic") + `
+const assert = require('assert');
+(async () => {
+  fail = true; await refresh();
+  assert.strictEqual(msgEl.textContent, 'jaringan putus');
+  fail = false; await refresh();
+  assert.strictEqual(msgEl.textContent, '', 'galat poll harus hilang setelah pulih');
+
+  setMsg('Akses ke port 3000 dicabut.'); await refresh();
+  assert.strictEqual(msgEl.textContent, 'Akses ke port 3000 dicabut.', 'pesan aksi tidak boleh terhapus refresh sukses');
+
+  fail = true; await refresh();                // galat poll menimpa pesan aksi (perilaku lama)
+  assert.strictEqual(msgEl.textContent, 'jaringan putus');
+  setMsg('Jalankan gagal: x'); fail = false; await refresh();   // aksi menimpa galat poll lebih dulu
+  assert.strictEqual(msgEl.textContent, 'Jalankan gagal: x', 'pesan aksi yang menimpa galat poll harus bertahan');
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	runNode(t, js)
+}
+
+// Putaran 17, K4: baris project mengirim nama folder ke revoke-all; baris manual tidak.
+func TestUIRevokeAllSendsProjectOnlyFromProjectRows(t *testing.T) {
+	src := appJS(t)
+	for _, want := range []string{
+		"revokeAll(revokePorts, skipped, project)",
+		"revokeBody(project)",
+		"f.skippedPorts, f.name)",
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("app.js harus memuat %q", want)
+		}
+	}
+	i := strings.Index(src, "function externalRow")
+	j := strings.Index(src[i:], "\n}\n")
+	if strings.Contains(src[i:i+j], "f.name, f.skippedPorts)") || strings.Count(src[i:i+j], "actionsFor(f.name, f.port, true, f.ports, f.skippedPorts)") != 1 {
+		t.Error("baris manual tidak boleh mengirim project")
+	}
+}
+
+// Putaran 17, Q3: sesi habis (401) membersihkan semua yang tertunda dan aksi pemilik menangani 401.
+func TestUISessionExpiryDropsPendingUi(t *testing.T) {
+	src := appJS(t)
+	// revokeLink dan galat share-create memakai actionError (401 -> showLogin).
+	for _, name := range []string{"async function revokeLink", "fail: (e) =>"} {
+		i := strings.Index(src, name)
+		if i < 0 || !strings.Contains(src[i:min(len(src), i+260)], "actionError(e)") {
+			t.Fatalf("%s harus memakai actionError(e)", name)
+		}
+	}
+	js := block(t, src, "msg-logic") + block(t, src, "session-logic") + `
+const assert = require('assert');
+const els = { msg: { textContent: '' }, 'share-dialog': { open: true, close() { this.open = false; } }, 'custom-dialog': { open: true, close() { this.open = false; } } };
+const $ = (id) => els[id];
+let abandoned = 0; function abandonRefreshes() { abandoned++; }
+let login = 0; function showLogin() { login++; dropPendingUi(); }
+
+// revokeAll: pesan sukses sudah tampil lalu refresh kena 401 -> layar login tidak boleh menyimpan pesan itu,
+// dan penulisan ulang pesan yang tertunda (seq === actionSeq) tidak boleh terjadi.
+const seq = startAction();
+setMsg('Akses ke port 3000 dicabut.');
+showLogin();
+assert.strictEqual(els.msg.textContent, '', 'pesan aksi tidak boleh tersisa di layar login');
+assert.notStrictEqual(seq, actionSeq, 'penulisan ulang pesan revokeAll harus dibatalkan');
+assert.strictEqual(els['share-dialog'].open, false, 'dialog Bagikan harus ditutup');
+assert.strictEqual(els['custom-dialog'].open, false, 'dialog custom harus ditutup');
+assert.strictEqual(abandoned, 1);
+// Dialog yang sudah tertutup tidak dipanggil close() lagi.
+let closes = 0; els['share-dialog'] = { open: false, close() { closes++; } };
+dropPendingUi(); assert.strictEqual(closes, 0);
+
+// actionError: 401 -> showLogin, selain itu pesan.
+login = 0;
+const e401 = new Error('tidak login'); e401.status = 401;
+actionError(e401); assert.strictEqual(login, 1);
+setMsg(''); actionError(new Error('gagal'));
+assert.strictEqual(els.msg.textContent, 'gagal'); assert.strictEqual(login, 1);
+`
+	runNode(t, js)
 }

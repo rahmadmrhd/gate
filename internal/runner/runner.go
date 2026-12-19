@@ -529,6 +529,15 @@ func (r *Runner) Start(ctx context.Context, project, dir string, argv []string, 
 	return nil
 }
 
+// CommandID mengembalikan ID perintah yang sedang/terakhir dijalankan project, atau "" bila belum pernah. Tanpa
+// pindai port (beda dengan Status): nilainya tetap sejak Start, jadi aman dipanggil di jalur yang tak butuh port.
+func (r *Runner) CommandID(project string) string {
+	if p := r.lookup(project); p != nil {
+		return p.commandID
+	}
+	return ""
+}
+
 // Status membaca keadaan project. Port sebenarnya diambil dari listener milik grup proses.
 func (r *Runner) Status(ctx context.Context, project string) Status {
 	p := r.lookup(project)

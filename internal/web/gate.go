@@ -47,6 +47,7 @@ type linkService interface {
 	CreateOwner(ctx context.Context, port int) (string, error)
 	Revoke(ctx context.Context, id int64) error
 	RevokeAll(ctx context.Context, port int) error
+	RevokeProject(ctx context.Context, port int, dir string) (int64, error)
 	ListShare(ctx context.Context) ([]store.Link, error)
 }
 
@@ -364,9 +365,29 @@ func (g *gate) revokeAll(w http.ResponseWriter, r *http.Request, _ string) {
 		writeErr(w, http.StatusBadRequest, "port tidak valid")
 		return
 	}
-	if err := g.svc.RevokeAll(r.Context(), port); err != nil {
+	var in struct {
+		Project string `json:"project"` // nama folder; diisi tombol di baris project, kosong untuk baris manual
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	if in.Project == "" { // per port: semua link di port itu (baris manual)
+		if err := g.svc.RevokeAll(r.Context(), port); err != nil {
+			writeErr(w, http.StatusInternalServerError, "terjadi kesalahan")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	// Per port DAN project (keputusan pemilik 2026-12-19): hanya link yang dibuat untuk folder project itu.
+	p, ok := g.resolve(w, in.Project)
+	if !ok {
+		return
+	}
+	n, err := g.svc.RevokeProject(r.Context(), port, p.Dir)
+	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "terjadi kesalahan")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": n})
 }

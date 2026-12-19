@@ -522,3 +522,46 @@ func TestRevokeAllLinks(t *testing.T) {
 		t.Fatalf("ulang harus 0, dapat %d", n)
 	}
 }
+
+func TestRevokeByPortAndProject(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	now := time.Now()
+	n := 0
+	mk := func(port int, project string) int64 {
+		n++
+		id, err := st.InsertLink(ctx, Link{Port: port, Project: project, Kind: "share",
+			CreatedAt: now, ExpiresAt: now.Add(time.Hour), TokenExpiresAt: now.Add(time.Hour)}, "h"+string(rune('a'+n)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	a := mk(5173, "/p/app_1%")
+	sub := mk(5173, "/p/app_1%/web")
+	other := mk(5173, "/p/appX1Y")                                      // `_`/`%` bukan wildcard
+	mirip := mk(5173, "/p/app_1%x")                                     // awalan sama, bukan subfolder
+	port2 := mk(6000, "/p/app_1%")                                      // port lain
+	got, err := st.RevokeByPortAndProject(ctx, 5173, "/p/app_1%/", now) // garis miring penutup dibuang
+	if err != nil || got != 2 {
+		t.Fatalf("dicabut %d err=%v", got, err)
+	}
+	ls, _ := st.ListActiveShare(ctx, now)
+	left := map[int64]bool{}
+	for _, l := range ls {
+		left[l.ID] = true
+	}
+	if left[a] || left[sub] || !left[other] || !left[mirip] || !left[port2] {
+		t.Fatalf("sisa: %v", left)
+	}
+	if got, err := st.RevokeByPortAndProject(ctx, 5173, "", now); err != nil || got != 0 {
+		t.Fatalf("dir kosong tidak boleh mencocokkan apa pun: %d %v", got, err)
+	}
+	if got, _ := st.RevokeByPortAndProject(ctx, 5173, "/", now); got != 0 {
+		t.Fatalf("root '/' dipangkas jadi kosong: %d", got)
+	}
+}

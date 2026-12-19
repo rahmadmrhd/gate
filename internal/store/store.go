@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"modernc.org/sqlite" // driver pure Go, nama driver "sqlite"
@@ -307,6 +308,24 @@ func (s *Store) RevokeByPort(ctx context.Context, port int, now time.Time) error
 	_, err := s.db.ExecContext(ctx,
 		`UPDATE links SET revoked_at = ? WHERE port = ? AND revoked_at IS NULL`, unix(now), port)
 	return err
+}
+
+// RevokeByPortAndProject mencabut link (share dan owner) pada satu port yang kolom project-nya adalah dir atau
+// berada di bawah dir (proses dev bisa ber-cwd di subfolder, mis. dir/web). Link project lain di port yang sama
+// tidak tersentuh. Mengembalikan jumlah link yang baru dicabut.
+func (s *Store) RevokeByPortAndProject(ctx context.Context, port int, dir string, now time.Time) (int64, error) {
+	dir = strings.TrimRight(dir, "/")
+	if dir == "" {
+		return 0, nil // jangan pernah mencocokkan semua project
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE links SET revoked_at = ? WHERE port = ? AND revoked_at IS NULL
+		 AND (project = ? OR substr(project, 1, length(?)) = ?)`,
+		unix(now), port, dir, dir+"/", dir+"/")
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // ActiveSessions menghitung sesi yang kini masih berlaku (belum kedaluwarsa, link belum dicabut/kedaluwarsa).

@@ -519,3 +519,70 @@ func TestOwnerRejectsCrossSiteFetch(t *testing.T) {
 		t.Errorf("tanpa cookie lintas situs: %d", w.Code)
 	}
 }
+
+// Putaran 17, K4: pencabutan dari baris project hanya menyentuh link yang dibuat untuk folder project itu
+// (per port DAN project); tanpa project (baris manual) tetap per port.
+func TestRevokeAllByProjectOnlyTouchesThatProjectsLinks(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	dirA, dirB := e.mkProject(t, "a"), e.mkProject(t, "b")
+	ctx := context.Background()
+	mk := func(project, label string) {
+		t.Helper()
+		e.mu.Lock()
+		e.probes[5173] = project
+		e.mu.Unlock()
+		if _, _, err := e.svc.CreateShare(ctx, 5173, label); err != nil {
+			t.Fatal(err)
+		}
+	}
+	active := func() map[string]bool {
+		ls, err := e.svc.ListShare(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := map[string]bool{}
+		for _, l := range ls {
+			m[l.Label] = true
+		}
+		return m
+	}
+	mk(dirA, "A")
+	mk(dirB, "B")
+	mk(dirA+"/web", "A-sub") // cwd di subfolder project tetap milik A
+	mk(dirA+"x", "A-mirip")  // awalan nama mirip, BUKAN subfolder A
+	if got := active(); len(got) != 4 {
+		t.Fatalf("setup: %v", got)
+	}
+
+	// Cabut dari baris B: hanya B.
+	w := e.json("POST", "/api/ports/5173/revoke-all", `{"project":"b"}`, c)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"revoked":1`) {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if got := active(); got["B"] || !got["A"] || !got["A-sub"] || !got["A-mirip"] {
+		t.Fatalf("hanya link B yang boleh tercabut: %v", got)
+	}
+	// Cabut dari baris A: A dan subfolder A, bukan "A-mirip".
+	w = e.json("POST", "/api/ports/5173/revoke-all", `{"project":"a"}`, c)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"revoked":2`) {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	if got := active(); got["A"] || got["A-sub"] || !got["A-mirip"] {
+		t.Fatalf("A dan subfoldernya tercabut, A-mirip tidak: %v", got)
+	}
+	// Project tanpa link: 200, revoked 0, tak ada yang berubah.
+	e.mkProject(t, "kosong")
+	w = e.json("POST", "/api/ports/5173/revoke-all", `{"project":"kosong"}`, c)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"revoked":0`) || !active()["A-mirip"] {
+		t.Fatalf("project tanpa link: %d %s", w.Code, w.Body)
+	}
+	// Folder tak dikenal: 404 dan tidak mencabut apa pun.
+	if w := e.json("POST", "/api/ports/5173/revoke-all", `{"project":"../etc"}`, c); w.Code != 404 || !active()["A-mirip"] {
+		t.Fatalf("project tak dikenal: %d %s", w.Code, w.Body)
+	}
+	// Tanpa project (baris manual / tombol port): per port, semua link.
+	if w := e.json("POST", "/api/ports/5173/revoke-all", `{}`, c); w.Code != 200 || len(active()) != 0 {
+		t.Fatalf("per port: %d %v", w.Code, active())
+	}
+}

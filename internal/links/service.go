@@ -6,6 +6,7 @@ package links
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"time"
 
 	"devgate/internal/store"
@@ -149,6 +150,25 @@ func (s *Service) Revoke(ctx context.Context, id int64) error {
 // RevokeAll mencabut semua link (share dan owner) pada satu port.
 func (s *Service) RevokeAll(ctx context.Context, port int) error {
 	return s.st.RevokeByPort(ctx, port, s.now())
+}
+
+// RevokeProject mencabut link pada satu port yang dibuat untuk project di folder dir (cwd persis atau di
+// bawahnya; juga jalur dir setelah symlink diselesaikan, karena cwd proses selalu jalur nyata). Link project lain
+// di port yang sama tidak tersentuh. Mengembalikan jumlah link yang dicabut (0 bila project tak punya link).
+func (s *Service) RevokeProject(ctx context.Context, port int, dir string) (int64, error) {
+	dirs := []string{dir}
+	if real, err := filepath.EvalSymlinks(dir); err == nil && real != dir {
+		dirs = append(dirs, real)
+	}
+	var total int64
+	for _, d := range dirs {
+		n, err := s.st.RevokeByPortAndProject(ctx, port, d, s.now())
+		if err != nil {
+			return total, err
+		}
+		total += n
+	}
+	return total, nil
 }
 
 // ListShare mendaftar link bagikan yang masih aktif.

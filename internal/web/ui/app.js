@@ -6,8 +6,8 @@ const POLL_MS = 3000;
 const MAX_LOG_LINES = 1000;
 // BEGIN timeouts (diuji lewat node di internal/web/ui_logic_test.go; jangan memakai DOM di blok ini)
 const API_TIMEOUT_MS = 8000; // batas waktu GET dan endpoint cepat: yang menggantung akhirnya selesai (galat), bukan selamanya
-// Stop dan Restart di server sah berjalan lebih lama dari 8 detik (Stop sampai ~9 dtk: SIGTERM 5 + SIGKILL 3 + 1;
-// Restart sampai ~19 dtk: Stop + batas Start 10). Batas UI harus di atas itu (tes membandingkannya dengan
+// Stop dan Restart di server sah berjalan lebih lama dari 8 detik (Stop sampai ~11 dtk: SIGTERM 5 + SIGKILL 3 + 1 +
+// tunggu log 1 + margin 1; Restart sampai ~21 dtk: Stop + batas Start 10; lihat runner.MaxStopDuration/MaxRestartDuration). Batas UI harus di atas itu (tes membandingkannya dengan
 // runner.MaxStopDuration dan runner.MaxRestartDuration), kalau tidak aksi yang sukses tampak "tidak menjawab".
 const STOP_TIMEOUT_MS = 15000;
 const RESTART_TIMEOUT_MS = 30000;
@@ -19,12 +19,41 @@ function actionTimeoutMs(action) {
 // END timeouts
 const REFRESH_WAIT_MS = API_TIMEOUT_MS + 2000; // batas menunggu refresh yang sedang jalan; > timeout GET jadi promise lama pasti selesai (refresh hanya berisi GET)
 
-function setMsg(text) { $('msg').textContent = text || ''; }
+// BEGIN msg-logic (diuji lewat node; `$` disediakan pemanggil)
+// Pesan yang berasal dari poll/refresh (galat jaringan) ditandai dan dihapus HANYA oleh refresh sukses berikutnya;
+// pesan aksi pemilik (setMsg tanpa fromPoll) tidak ikut terhapus.
+let msgFromPoll = false;
+function setMsg(text, fromPoll) {
+  $('msg').textContent = text || '';
+  msgFromPoll = !!(fromPoll && text);
+}
+function clearPollMsg() { if (msgFromPoll) setMsg(''); }
+// END msg-logic
 
+// BEGIN session-logic (diuji lewat node; `$`, setMsg, abandonRefreshes disediakan blok lain atau pemanggil)
 // Penanda aksi pemilik terakhir: aksi yang menulis ulang pesannya sesudah menunggu (revokeAll) tidak boleh
 // menimpa pesan aksi yang lebih baru. Setiap aksi memulai dengan startAction() (menghapus pesan lama).
 let actionSeq = 0;
 function startAction() { setMsg(''); return ++actionSeq; }
+
+// Sesi habis (401) atau keluar: buang semua yang tertunda supaya tidak muncul di layar login: refresh yang jalan,
+// pesan aksi yang menunggu (actionSeq naik: revokeAll tidak menulis ulang pesannya), pesan yang sudah tampil
+// (#msg ada di luar #app, jadi terlihat di layar login), dan dialog modal yang masih terbuka di atasnya.
+function dropPendingUi() {
+  abandonRefreshes();
+  actionSeq++;
+  setMsg('');
+  for (const id of ['share-dialog', 'custom-dialog']) {
+    const d = $(id);
+    if (d && d.open) d.close();
+  }
+}
+
+// Galat aksi pemilik: 401 -> layar login; selain itu tampilkan pesannya.
+function actionError(e) {
+  if (e.status === 401) showLogin(); else setMsg(e.message);
+}
+// END session-logic
 
 async function api(method, path, body, timeoutMs = API_TIMEOUT_MS) {
   let res;
@@ -73,6 +102,7 @@ function button(text, onClick, cls, disabled) {
 }
 
 function showLogin() {
+  dropPendingUi(); // poll/pesan/dialog yang tertunda tidak boleh muncul lagi sesudah logout/401
   closeLog();
   $('app').hidden = true;
   $('login').hidden = false;
@@ -84,11 +114,15 @@ function skippedText(skipped) {
   if (!skipped || skipped.length === 0) return '';
   return skipped.map((s) => 'Port ' + s.port + ' dilewati (sedang dipakai ' + s.by + ')').join('; ');
 }
-function revokeConfirmText(ports, skipped) {
-  const head = ports.length ? 'Cabut semua akses ke port ' + ports.join(', ') + '?' : 'Tidak ada port yang bisa dicabut.';
+// project (nama folder) diisi untuk tombol di baris project: hanya link yang dibuat untuk folder itu yang dicabut
+// (per port DAN project; keputusan pemilik 2026-12-19), bukan link project lain di port yang sama.
+function revokeConfirmText(ports, skipped, project) {
+  const scope = project ? ' (hanya link project ' + project + ')' : '';
+  const head = ports.length ? 'Cabut semua akses ke port ' + ports.join(', ') + scope + '?' : 'Tidak ada port yang bisa dicabut.';
   const sk = skippedText(skipped);
   return sk ? head + '\n' + sk + '. Cabut lewat barisnya sendiri bila perlu.' : head;
 }
+function revokeBody(project) { return project ? { project } : {}; }
 // Port yang dicabut: `ports` dari server. Cadangan [port] hanya bila server tak mengirim ports DAN tak ada port
 // yang dilewati (kalau semua dilewati, tidak ada yang boleh dicabut).
 function revokePortsOf(port, ports, skipped) {
@@ -109,8 +143,18 @@ let refreshSeq = 0;
 async function doRefresh() {
   const seq = ++refreshSeq;
   let data;
-  try { data = await loadAll(); } catch (e) { if (seq === refreshSeq) onRefreshError(e); return; }
-  if (seq === refreshSeq) applyRefresh(data);
+  try { data = await loadAll(); } catch (e) { if (seq === refreshSeq) pollError(e); return; }
+  if (seq === refreshSeq) { clearPollMsg(); applyRefresh(data); }
+}
+
+function pollError(e) {
+  if (e.status === 401) showLogin(); else setMsg(e.message, true);
+}
+
+// Buang semua refresh yang sedang jalan: hasil dan galatnya diabaikan (dipakai showLogin).
+function abandonRefreshes() {
+  refreshing = null;
+  refreshSeq++;
 }
 
 function refresh() {
@@ -164,10 +208,6 @@ function applyRefresh({ list, links }) {
   if ($('custom-dialog').open) renderCustomList();
 }
 
-function onRefreshError(e) {
-  if (e.status === 401) showLogin(); else setMsg(e.message);
-}
-
 // Polling hanya saat tab terlihat dan sudah login.
 setInterval(() => {
   if (document.visibilityState === 'visible' && !$('app').hidden && !$('share-dialog').open) refresh();
@@ -194,19 +234,19 @@ function externalRow(f) {
   const info = el('div', undefined, 'grow');
   info.append(el('strong', f.name), document.createTextNode(' '), el('span', 'manual', 'tag'),
     el('small', ':' + f.port + (f.cmd ? ' · ' + f.cmd : '')));
-  li.append(info, actionsFor(f.name, f.port, true, f.ports, f.skippedPorts));
+  li.append(info, actionsFor(f.name, f.port, true, f.ports, f.skippedPorts)); // baris manual: per port, tanpa project
   return li;
 }
 
 // Buka/Bagikan hanya saat project melayani (enabled); "Cabut semua akses" mencabut semua port di `ports`
 // (saat stopped/exited: port tetap DAN beberapa port listen sah terakhir; tetap per-port, bukan per-folder).
-function actionsFor(name, port, enabled, ports, skipped) {
+function actionsFor(name, port, enabled, ports, skipped, project) {
   const box = el('div', undefined, 'actions');
   const revokePorts = revokePortsOf(port, ports, skipped);
   box.append(
     button('Buka', () => openProject(port), undefined, !enabled),
     button('Bagikan', () => openShare(name, port), undefined, !enabled),
-    button('Cabut semua akses', () => revokeAll(revokePorts, skipped), 'danger', revokePorts.length === 0),
+    button('Cabut semua akses', () => revokeAll(revokePorts, skipped, project), 'danger', revokePorts.length === 0),
   );
   return box;
 }
@@ -256,7 +296,7 @@ function folderRow(f) {
     button('Perintah custom', () => openCustom(f.name)),
   );
   li.append(box);
-  const share = actionsFor(f.name, f.port, f.state === 'running', f.ports, f.skippedPorts);
+  const share = actionsFor(f.name, f.port, f.state === 'running', f.ports, f.skippedPorts, f.name);
   li.append(share);
   const sk = skippedText(f.skippedPorts);
   if (sk) li.append(el('small', sk + '.', 'skipped'));
@@ -307,14 +347,14 @@ async function openProject(port) {
 
 async function revokeLink(id) {
   startAction();
-  try { await api('DELETE', '/api/links/' + id); await refreshFresh(); } catch (e) { setMsg(e.message); }
+  try { await api('DELETE', '/api/links/' + id); await refreshFresh(); } catch (e) { actionError(e); }
 }
 
-async function revokeAll(ports, skipped) {
-  if (!confirm(revokeConfirmText(ports, skipped))) return;
+async function revokeAll(ports, skipped, project) {
+  if (!confirm(revokeConfirmText(ports, skipped, project))) return;
   const seq = startAction();
   // Lanjutkan semua port walau ada yang gagal, lalu laporkan mana yang berhasil dan mana yang gagal.
-  const res = await Promise.allSettled(ports.map((port) => api('POST', '/api/ports/' + port + '/revoke-all', {})));
+  const res = await Promise.allSettled(ports.map((port) => api('POST', '/api/ports/' + port + '/revoke-all', revokeBody(project))));
   const okPorts = ports.filter((_, i) => res[i].status === 'fulfilled');
   const failed = ports.map((port, i) => ({ port, r: res[i] })).filter((x) => x.r.status === 'rejected');
   if (failed.some((x) => x.r.reason && x.r.reason.status === 401)) { showLogin(); return; }
@@ -331,28 +371,59 @@ async function revokeAll(ports, skipped) {
 }
 
 // ---- dialog bagikan ----
+// BEGIN share-logic (diuji lewat node; jangan memakai DOM di blok ini)
+// Nomor urut per pembukaan dialog: respons "Buat link" yang tiba sesudah dialog ditutup atau dibuka untuk project lain
+// tidak boleh menampilkan URL-nya di dialog yang sekarang. Selama request, tombol dimatikan (klik ganda = dua link).
+let shareSeq = 0;
+function shareOpened() { return ++shareSeq; }
+function shareClosed() { return ++shareSeq; }
+async function runShareCreate(call, ui) {
+  if (ui.busy()) return;
+  const mine = shareSeq;
+  ui.setBusy(true);
+  try {
+    const res = await call();
+    if (!res || !res.url) throw new Error('respons server tidak valid');
+    if (mine !== shareSeq) { ui.late(); return; }
+    ui.show(res.url);
+  } catch (e) {
+    if (mine === shareSeq) ui.fail(e);
+  } finally {
+    if (mine === shareSeq) ui.setBusy(false);
+  }
+}
+// END share-logic
+
 let sharePort = 0;
 
 function openShare(name, port) {
+  shareOpened();
   sharePort = port;
   $('share-title').textContent = 'Bagikan ' + name + ' (:' + port + ')';
   $('share-label').value = '';
   $('share-url').value = '';
   $('share-result').hidden = true;
   $('share-create').hidden = false;
+  $('share-create').disabled = false;
   $('share-dialog').showModal();
 }
 
-$('share-create').addEventListener('click', async () => {
+$('share-create').addEventListener('click', () => {
+  if ($('share-create').disabled) return;
   startAction();
-  try {
-    const res = await api('POST', '/api/links', { port: sharePort, label: $('share-label').value });
-    if (!res || !res.url) throw new Error('respons server tidak valid');
-    $('share-url').value = res.url;
-    $('share-result').hidden = false;
-    $('share-create').hidden = true;
-    refreshFresh();
-  } catch (e) { setMsg(e.message); $('share-dialog').close(); }
+  const port = sharePort, label = $('share-label').value;
+  return runShareCreate(() => api('POST', '/api/links', { port, label }), {
+    busy: () => $('share-create').disabled,
+    setBusy: (b) => { $('share-create').disabled = b; },
+    show: (url) => {
+      $('share-url').value = url;
+      $('share-result').hidden = false;
+      $('share-create').hidden = true;
+      refreshFresh();
+    },
+    late: () => { setMsg('Link dibuat, tetapi dialog sudah ditutup; lihat daftar link aktif.'); refreshFresh(); },
+    fail: (e) => { actionError(e); $('share-dialog').close(); },
+  });
 });
 
 $('share-copy').addEventListener('click', async () => {
@@ -361,7 +432,7 @@ $('share-copy').addEventListener('click', async () => {
 });
 
 // URL dihapus dari DOM saat dialog ditutup: hanya tampil sekali.
-$('share-dialog').addEventListener('close', () => { $('share-url').value = ''; });
+$('share-dialog').addEventListener('close', () => { shareClosed(); $('share-url').value = ''; });
 $('share-close').addEventListener('click', () => $('share-dialog').close());
 
 // ---- log (SSE) ----

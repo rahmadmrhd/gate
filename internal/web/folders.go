@@ -32,6 +32,7 @@ type projectRunner interface {
 	Stop(ctx context.Context, project string) error
 	Restart(ctx context.Context, project, dir string, argv []string, shell, commandID string) error
 	Status(ctx context.Context, project string) runner.Status
+	CommandID(project string) string
 	StatusAllWith(ls []discover.Listener, scanErr error) map[string]runner.Status
 	PortsOf(ctx context.Context, project string) []int
 	Subscribe(project string) (history []string, live <-chan string, cancel func())
@@ -132,10 +133,18 @@ func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
 	if scanErr != nil {
 		slog.Warn("scan listener", "err", scanErr)
 	}
+	// Port "dipakai proses lain" hanya bila listener-nya lolos syarat baris manual (127.0.0.1 dan port diizinkan),
+	// sehingga port yang dilewati SELALU punya baris sendiri untuk dicabut; listener ::1/0.0.0.0 tidak membuat port
+	// dilewati (keputusan pemilik 2026-12-19, putaran 17 K3). Bila beberapa soket di satu port, nama yang terbaca
+	// menang atas "(tanpa nama)" (Q5).
 	inUse := map[int]string{}
 	for _, l := range ls {
-		if _, dup := inUse[l.Port]; !dup {
-			inUse[l.Port] = discover.DisplayName(l.Project)
+		if l.Addr != "127.0.0.1" || !g.cfg.PortAllowed(l.Port) {
+			continue
+		}
+		name := discover.DisplayName(l.Project)
+		if cur, seen := inUse[l.Port]; !seen || (l.Project != "" && cur == discover.DisplayName("")) {
+			inUse[l.Port] = name
 		}
 	}
 	owned := map[int]bool{} // port milik folder yang sedang running/blocked (Status.Port saja; port kedua tampil sebagai baris manual)
@@ -253,7 +262,7 @@ func (g *gate) startOrRestart(restart bool) func(http.ResponseWriter, *http.Requ
 			return
 		}
 		if restart && in.CommandID == "" {
-			in.CommandID = g.runner.Status(r.Context(), p.Name).CommandID
+			in.CommandID = g.runner.CommandID(p.Name) // tanpa pindai port: Restart tak boleh menunggu `ss`
 			if in.CommandID == "" {
 				writeErr(w, http.StatusBadRequest, "tidak ada perintah untuk dijalankan ulang")
 				return

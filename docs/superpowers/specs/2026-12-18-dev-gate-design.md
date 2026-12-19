@@ -447,9 +447,9 @@ Tugasnya:
    tetap. Kegagalan `cmd.Start()` yang tak terduga (mis. izin) masih bisa memutus pipa lama. Tes:
    `TestFailedStartKeepsDetachedWriterAlive`.
 3. **Pesan "Cabut semua akses" tahan timpa.** `refresh()` kini mengembalikan promise yang sedang berjalan.
-   `revokeAll` menulis pesan segera, lalu menunggu refresh yang berjalan (batas 5 detik, `REFRESH_WAIT_MS`),
-   refresh sekali lagi, dan menulis ulang pesannya, sehingga galat poll tidak menimpanya dan GET yang
-   menggantung tidak menahannya.
+   `revokeAll` menulis pesan segera, lalu menunggu refresh yang berjalan, refresh sekali lagi, dan menulis
+   ulang pesannya, sehingga galat poll tidak menimpanya. (Kalimat lama "GET yang menggantung tidak
+   menahannya" tidak tepat: lihat putaran 8, butir 1.)
 4. **Tes M2 tidak flaky.** `TestRestartSpawnsNewProcessAfterOldLogReleased` menunggu isi marker (ditulis
    atomik) dan membandingkan URUTAN: begitu PID proses baru terlihat, `logDone` proses lama harus sudah tertutup
    (tanpa `sleep` tipis). Dijalankan `-count=20`.
@@ -459,6 +459,31 @@ Tugasnya:
 6. **Dokumen.** Baris tambahan untuk port kedua project running ditulis di "Daftar di UI"; aturan pencatatan
    riwayat (prune, jeda) di "Model data"; nama baris kedua dikoreksi (folder kerja proses lewat
    `discover.DisplayName`, bukan nama project) di spek (putaran 6 butir 1) dan `docs/e2e-checklist.md`.
+
+#### Putaran perbaikan 8 (2026-12-19; temuan review putaran 7 yang sudah diverifikasi; dikerjakan implementer, bukan keputusan baru pemilik)
+
+1. **Batas waktu request UI (M1).** Bila GET poll menggantung, refresh kedua mendapat promise yang sama sehingga
+   pesan "Cabut semua akses" bisa tertimpa. `api()` kini memakai `AbortSignal.timeout(8 detik)`
+   (`API_TIMEOUT_MS`; galat yang tampil: "server tidak menjawab (batas waktu 8 detik)"), jadi promise lama pasti
+   selesai dan refresh berikutnya benar-benar baru. `REFRESH_WAIT_MS` = `API_TIMEOUT_MS` + 2 detik (lebih besar
+   dari batas request, supaya promise yang ditunggu pasti sudah selesai). Kalimat putaran 7 butir 3
+   dikoreksi: menunggu refresh dibatasi, dan batas itu bergantung pada batas waktu request ini.
+2. **Satu refresh pada kasus biasa (M2, M7).** Fungsi bersama `refreshFresh()`: bila ada refresh berjalan, tunggu
+   dia (dengan batas) lalu refresh baru; bila tidak ada, cukup satu refresh baru. Dipakai `revokeAll`, Cabut
+   link, daftar perintah custom, aksi folder (Jalankan/Stop/Restart), dan pembuatan link bagikan.
+3. **Pesan aksi baru tidak ditimpa (M3).** Penghitung `actionSeq` naik tiap aksi pemilik memulai
+   (`startAction()` yang juga menghapus pesan lama). `revokeAll` menyimpan nilainya dan hanya menulis ulang
+   pesannya bila belum ada aksi lain yang dimulai selama menunggu.
+4. **Galat folder dibungkus (M4).** `Start` menyertakan galat `os.Stat(dir)` asli (`%w`, mis. izin ditolak vs tak
+   ada) ke error yang dicatat `slog.Error` di pemanggil; klien tetap hanya menerima pesan umum. Folder yang
+   bukan direktori punya pesan sendiri ("bukan folder").
+5. **Jeda DB dipasang sebelum menulis (M5).** `retryUntil` diisi di bawah kunci yang sama dengan pemeriksaan,
+   SEBELUM `AddListenPort`; hanya batch yang sukses seluruhnya menghapusnya. Poll bersamaan (mis. `Status` dan
+   `StatusAll` dari dua request) tidak ikut mencoba. Tes: `TestConcurrentPollsDuringDBFailureWriteOnce`.
+6. **Tes Start gagal diperluas (M6).** `TestFailedStartKeepsDetachedWriterAlive` kini mencakup path absolut tak
+   ada, nama tanpa slash tak ada di PATH, path relatif berslash tak ada, folder hilang, dan folder yang berupa
+   berkas; penulis lepas lama tetap hidup di semua kasus. `TestStartRelativeSlashBinaryInProjectDirWorks`
+   memastikan `bin/x` executable di folder project (pola `bin/rails server`) tetap jalan.
 
 **Masih terbuka (menunggu pemilik; sengaja tidak dikerjakan di putaran 5):** (a) batas jumlah `t` yang
 diperiksa per request (`maxTokenChecks`, putaran 3 butir 4) saat ini melewatkan sisanya sebagai parameter app;

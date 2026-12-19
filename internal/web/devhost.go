@@ -3,6 +3,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -15,7 +16,7 @@ import (
 // accessService adalah bagian links.Service yang dipakai handler host dev.
 type accessService interface {
 	Authorize(ctx context.Context, port int, sessionID string) error
-	Exchange(ctx context.Context, port int, tok string) (string, time.Time, error)
+	ExchangeWithSession(ctx context.Context, port int, tok, cur string) (string, time.Time, error)
 	KnownToken(ctx context.Context, tok string) (bool, error)
 }
 
@@ -72,14 +73,16 @@ func (h *devHost) auth(w http.ResponseWriter, r *http.Request) {
 }
 
 // gateToken memilih token Gate dari parameter `t` (lihat splitToken). Galat database saat memeriksa
-// dikembalikan (bukan ditelan) supaya pemanggil menolak request, bukan meloloskannya.
+// dikembalikan (bukan ditelan) supaya pemanggil menolak request, bukan meloloskannya. Lebih dari
+// maxTokenChecks parameter `t` berbentuk token juga galat (fail-closed): request ditolak, tidak diteruskan.
 func (h *devHost) gateToken(ctx context.Context, rawQuery string) (tok, rest string, err error) {
-	n := 0
+	if countTokenShaped(rawQuery) > maxTokenChecks {
+		return "", "", errTooManyTokens
+	}
 	tok, rest = splitToken(rawQuery, func(v string) bool {
-		if !isTokenShape(v) || n >= maxTokenChecks || err != nil {
+		if !isTokenShape(v) || err != nil {
 			return false
 		}
-		n++
 		ok, e := h.svc.KnownToken(ctx, v)
 		if e != nil {
 			slog.Warn("gagal memeriksa token Gate", "err", e)
@@ -115,7 +118,17 @@ func (h *devHost) exchange(w http.ResponseWriter, r *http.Request) {
 		deny(w)
 		return
 	}
-	sid, exp, err := h.svc.Exchange(r.Context(), port, tok)
+	// Cookie akses yang sudah dibawa (tepat satu; duplikat sudah ditolak di atas) dipakai ulang bila milik
+	// link yang sama: tidak ada sesi baru, jadi batas sesi per link tidak habis oleh buka-ulang link.
+	cur := ""
+	if c, err := r.Cookie(h.cfg.AccessCookie); err == nil {
+		cur = c.Value
+	}
+	sid, exp, err := h.svc.ExchangeWithSession(r.Context(), port, tok, cur)
+	if err == nil && sid == "" {
+		h.redirectClean(w, path, rest)
+		return
+	}
 	if err != nil {
 		// Token tak berlaku (mis. sudah terpakai) tapi pengunjung sudah punya cookie sah:
 		// cukup buang token dari URL, jangan tampilkan 401.
@@ -164,10 +177,24 @@ func isTokenShape(v string) bool {
 	return true
 }
 
-// maxTokenChecks: batas parameter `t` berbentuk token yang diperiksa ke DB per request. Selebihnya diabaikan
-// (dianggap parameter milik app dev), supaya satu URL berisi ratusan `t=` tidak memicu ratusan query.
-// Token Gate yang sah hanya satu; app dev tidak punya alasan memakai lebih dari beberapa `t` berbentuk token.
+// maxTokenChecks: batas parameter `t` berbentuk token per request. Lebih dari ini ditolak 401 polos
+// (fail-closed, keputusan pemilik 2026-12-19), supaya satu URL berisi ratusan `t=` tidak memicu ratusan
+// query DB dan token Gate yang terselip di urutan belakang tidak terbawa ke app dev. Token Gate yang sah
+// hanya satu; app dev tidak punya alasan memakai lebih dari beberapa `t` berbentuk token.
 const maxTokenChecks = 4
+
+var errTooManyTokens = errors.New("terlalu banyak parameter t berbentuk token")
+
+// countTokenShaped menghitung parameter `t` berbentuk token di query mentah.
+func countTokenShaped(rawQuery string) int {
+	n := 0
+	for _, kv := range strings.Split(rawQuery, "&") {
+		if k, v, _ := strings.Cut(kv, "="); k == "t" && isTokenShape(v) {
+			n++
+		}
+	}
+	return n
+}
 
 // splitToken memilih parameter `t` pertama yang lolos isGate dan mengembalikan sisa query tanpa SEMUA
 // parameter `t`, urutan dan penulisan aslinya terjaga. tok kosong bila tidak ada token Gate.

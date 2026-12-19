@@ -212,16 +212,32 @@ func TestStickyPortNoLongerAllowedIsReplaced(t *testing.T) {
 	}
 }
 
-func TestStickyPortNotAllowedButInUseStaysErrPortInUse(t *testing.T) {
+// Putaran 9, butir 1: port tetap tak sah diganti walau sedang dipakai proses lain.
+func TestStickyPortNotAllowedButInUseIsReplaced(t *testing.T) {
 	fs, fp := &fakeScan{}, newFakePorts()
 	fp.m["p"] = 3000 // di luar rentang
 	fs.set(discover.Listener{Port: 3000, Addr: "127.0.0.1", PID: 1})
 	r := New(4, fs.scan, fp, tMin, tMax, nil)
 	t.Cleanup(r.StopAll)
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30", ""); err != nil {
+		t.Fatalf("port tak sah harus diganti, bukan galat: %v", err)
+	}
+	if got := fp.get("p"); got == 3000 || got < tMin || got > tMax {
+		t.Fatalf("port baru tidak sah: %d", got)
+	}
+}
+
+// Port tetap sah yang sedang dipakai proses lain tetap ErrPortInUse dan tidak berpindah.
+func TestStickyPortAllowedButInUseStaysErrPortInUse(t *testing.T) {
+	fs, fp := &fakeScan{}, newFakePorts()
+	fp.m["p"] = tMin + 5
+	fs.set(discover.Listener{Port: tMin + 5, Addr: "127.0.0.1", PID: 1})
+	r := New(4, fs.scan, fp, tMin, tMax, nil)
+	t.Cleanup(r.StopAll)
 	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30", ""); !errors.Is(err, ErrPortInUse) {
 		t.Fatalf("want ErrPortInUse, got %v", err)
 	}
-	if fp.get("p") != 3000 {
+	if fp.get("p") != tMin+5 {
 		t.Fatalf("port tidak boleh berpindah diam-diam: %d", fp.get("p"))
 	}
 }

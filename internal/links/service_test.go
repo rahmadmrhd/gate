@@ -367,3 +367,54 @@ func TestKnownTokenReturnsDBError(t *testing.T) {
 		t.Fatalf("galat DB harus dikembalikan: ok=%v err=%v", ok, err)
 	}
 }
+
+// Putaran 9, butir 2: cookie akses sah milik link yang sama -> tak ada sesi baru; sesi pertama tidak
+// terdorong keluar oleh batas 20 sesi walau link dibuka berulang kali.
+func TestExchangeReusesSessionOfSameLink(t *testing.T) {
+	svc, _ := newSvc(t)
+	tok, _, err := svc.CreateShare(ctx, 3000, "teman")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid, _, err := svc.Exchange(ctx, 3000, tok)
+	if err != nil || sid == "" {
+		t.Fatalf("exchange awal: %q %v", sid, err)
+	}
+	for i := 0; i < 30; i++ { // > 20
+		got, exp, err := svc.ExchangeWithSession(ctx, 3000, tok, sid)
+		if err != nil || got != "" || !exp.IsZero() {
+			t.Fatalf("pakai ulang #%d: sid=%q exp=%v err=%v", i, got, exp, err)
+		}
+	}
+	if err := svc.Authorize(ctx, 3000, sid); err != nil {
+		t.Fatalf("sesi pertama harus tetap sah: %v", err)
+	}
+
+	// Cookie ngawur / kosong: sesi baru.
+	for _, cur := range []string{"", "sesi-ngawur"} {
+		got, _, err := svc.ExchangeWithSession(ctx, 3000, tok, cur)
+		if err != nil || got == "" || got == sid {
+			t.Fatalf("cur=%q harus sesi baru: %q %v", cur, got, err)
+		}
+	}
+
+	// Sesi milik link LAIN (port sama) tidak dipakai ulang untuk token ini.
+	tok2, _, _ := svc.CreateShare(ctx, 3000, "lain")
+	sid2, _, _ := svc.Exchange(ctx, 3000, tok2)
+	got, _, err := svc.ExchangeWithSession(ctx, 3000, tok, sid2)
+	if err != nil || got == "" {
+		t.Fatalf("sesi link lain harus menghasilkan sesi baru: %q %v", got, err)
+	}
+
+	// Token tak sah tetap ditolak walau cookie sah.
+	if _, _, err := svc.ExchangeWithSession(ctx, 3000, "token-ngawur", sid); !errors.Is(err, ErrDenied) {
+		t.Fatalf("token ngawur: %v", err)
+	}
+	// Link dicabut: pakai ulang tidak meloloskan.
+	if err := svc.RevokeAll(ctx, 3000); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.ExchangeWithSession(ctx, 3000, tok, sid); !errors.Is(err, ErrDenied) {
+		t.Fatalf("link dicabut: %v", err)
+	}
+}

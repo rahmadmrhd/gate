@@ -86,6 +86,15 @@ func (s *Service) sameProject(ctx context.Context, l store.Link) bool {
 
 // Exchange menukar token jadi sesi baru. Semua kegagalan menjadi ErrDenied.
 func (s *Service) Exchange(ctx context.Context, port int, tok string) (string, time.Time, error) {
+	return s.ExchangeWithSession(ctx, port, tok, "")
+}
+
+// ExchangeWithSession seperti Exchange, tetapi bila cur (cookie akses yang dibawa request) adalah sesi sah
+// milik link yang sama dengan token, TIDAK dibuat sesi baru: sid kosong dan err nil, pemanggil cukup
+// mengalihkan ke URL bersih. Cookie yang ada tidak diperpanjang, jadi umur sesi tak pernah melewati link.
+// Ini menjaga batas sesi per link (maxSessionsPerLink) dari habis oleh pengunjung yang membuka link
+// bagikan berulang kali.
+func (s *Service) ExchangeWithSession(ctx context.Context, port int, tok, cur string) (string, time.Time, error) {
 	now := s.now()
 	if !s.portAllowed(port) { // lapis tambahan bila daftar blokir berubah setelah link dibuat
 		return "", time.Time{}, ErrDenied
@@ -93,6 +102,11 @@ func (s *Service) Exchange(ctx context.Context, port int, tok string) (string, t
 	l, err := s.st.RedeemToken(ctx, token.Hash(tok), port, now)
 	if err != nil || !s.sameProject(ctx, l) {
 		return "", time.Time{}, ErrDenied
+	}
+	if cur != "" {
+		if cl, err := s.st.LinkBySession(ctx, token.Hash(cur), now); err == nil && cl.ID == l.ID {
+			return "", time.Time{}, nil
+		}
 	}
 	sid, err := token.New()
 	if err != nil {

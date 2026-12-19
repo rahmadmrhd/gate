@@ -25,6 +25,8 @@ type fakeSvc struct {
 	exp        time.Time
 	knownErr   error    // bila diisi, KnownToken mengembalikan galat ini
 	knownCalls []string // token yang diperiksa KnownToken, berurutan
+	reuse      bool     // bila true, Exchange memakai ulang sesi goodSID yang dibawa request
+	curSeen    []string // nilai cookie akses yang diteruskan ke ExchangeWithSession
 }
 
 func (f *fakeSvc) Authorize(_ context.Context, port int, sid string) error {
@@ -35,9 +37,13 @@ func (f *fakeSvc) Authorize(_ context.Context, port int, sid string) error {
 	return links.ErrDenied
 }
 
-func (f *fakeSvc) Exchange(_ context.Context, port int, tok string) (string, time.Time, error) {
+func (f *fakeSvc) ExchangeWithSession(_ context.Context, port int, tok, cur string) (string, time.Time, error) {
 	f.calls++
+	f.curSeen = append(f.curSeen, cur)
 	if port == 3000 && tok == goodTok {
+		if cur == goodSID && f.reuse {
+			return "", time.Time{}, nil // sesi yang dibawa milik link yang sama: pakai ulang
+		}
 		return goodSID, f.exp, nil
 	}
 	return "", time.Time{}, links.ErrDenied
@@ -98,7 +104,7 @@ func TestAuthAllowsValidCookie(t *testing.T) {
 }
 
 func TestExchangeRedirectsWithoutToken(t *testing.T) {
-	h, f := newDev("gate_s")
+	h, f := newDev("__Host-gate_s")
 	w := do(h, "/exchange", testHost, "/app/page?t="+goodTok, "", "")
 	if w.Code != 302 {
 		t.Fatalf("want 302, got %d", w.Code)
@@ -115,9 +121,13 @@ func TestExchangeRedirectsWithoutToken(t *testing.T) {
 		t.Fatalf("cookies %v", cs)
 	}
 	c := cs[0]
-	if c.Name != "gate_s" || c.Value != goodSID || c.Domain != "" || !c.Secure || !c.HttpOnly ||
+	if c.Name != "__Host-gate_s" || c.Path != "/" || c.Value != goodSID || c.Domain != "" || !c.Secure || !c.HttpOnly ||
 		c.SameSite != http.SameSiteLaxMode || !c.Expires.Equal(f.exp) {
 		t.Fatalf("cookie %+v", c)
+	}
+	// Syarat awalan __Host- (RFC 6265bis): Secure, Path=/, tanpa Domain; tanpa itu browser menolak cookie.
+	if sc := w.Header().Get("Set-Cookie"); !strings.HasPrefix(sc, "__Host-gate_s=") || !strings.Contains(sc, "; Secure") || !strings.Contains(sc, "; Path=/;") {
+		t.Fatalf("Set-Cookie tak memenuhi syarat __Host-: %s", sc)
 	}
 	if strings.Contains(w.Header().Get("Set-Cookie"), "Domain") {
 		t.Fatalf("Set-Cookie berisi Domain: %s", w.Header().Get("Set-Cookie"))
@@ -398,39 +408,69 @@ func TestDuplicateAccessCookieWithSpaceBeforeEquals(t *testing.T) {
 	}
 }
 
-// Putaran perbaikan 3, butir 4: paling banyak maxTokenChecks parameter `t` berbentuk token diperiksa ke DB;
-// sisanya diabaikan, bukan dianggap token Gate (token Gate sah di urutan ke-5 tidak ditukar).
-func TestTokenShapedParamsCheckedAtMostFour(t *testing.T) {
+// Putaran perbaikan 9, butir 3 (menggantikan "selebihnya diabaikan" putaran 3, butir 4): lebih dari
+// maxTokenChecks parameter `t` berbentuk token -> 401 polos (fail-closed) di /_auth dan /exchange.
+func TestTooManyTokenShapedParamsDenied(t *testing.T) {
 	h, f := newDev("gate_s")
 	var q []string
 	for i := 0; i < 10; i++ {
 		q = append(q, "t="+strings.Repeat(string(rune('A'+i)), 43))
 	}
-	// Tanpa token Gate sungguhan: pemeriksaan DB berhenti di 4, dan jawaban tetap 204 (semua milik app).
-	if w := do(h, "/_auth", testHost, "/?"+strings.Join(q, "&"), "gate_s", goodSID); w.Code != 204 {
-		t.Fatalf("%d", w.Code)
+	// /_auth: walau cookie sah, 401; tak ada query DB.
+	isDenied(t, do(h, "/_auth", testHost, "/?"+strings.Join(q, "&"), "gate_s", goodSID))
+	if len(f.knownCalls) != 0 {
+		t.Fatalf("KnownToken tak boleh dipanggil: %v", f.knownCalls)
 	}
-	if len(f.knownCalls) != maxTokenChecks {
-		t.Fatalf("KnownToken dipanggil %d kali, mau %d", len(f.knownCalls), maxTokenChecks)
-	}
-	// Token Gate sah di urutan ke-5 diabaikan: dianggap parameter app, tidak ditukar.
-	f.knownCalls = nil
+	// 5 t berbentuk token, yang ke-5 token Gate sah: tetap 401 di keduanya dan tidak ada sesi dibuat.
 	uri := "/?" + strings.Join(q[:4], "&") + "&t=" + goodTok
 	isDenied(t, do(h, "/exchange", testHost, uri, "", ""))
-	if len(f.knownCalls) != maxTokenChecks {
-		t.Fatalf("exchange: KnownToken dipanggil %d kali", len(f.knownCalls))
+	isDenied(t, do(h, "/_auth", testHost, uri, "gate_s", goodSID))
+	if f.calls != 0 { // 401 sebelum Authorize/Exchange
+		t.Fatalf("Authorize/Exchange dipanggil %d kali", f.calls)
 	}
-	// Token Gate sah di urutan ke-4 masih ditukar.
+	// Tepat 4 (token Gate sah di urutan ke-4) masih ditukar.
 	uri = "/?" + strings.Join(q[:3], "&") + "&t=" + goodTok
 	if w := do(h, "/exchange", testHost, uri, "", ""); w.Code != 302 {
 		t.Fatalf("token di urutan ke-4 harus ditukar: %d", w.Code)
 	}
 	// Parameter t yang tidak berbentuk token tidak memakai jatah.
-	f.knownCalls = nil
 	uri = "/?t=1&t=2&t=3&t=4&t=5&t=" + goodTok
 	if w := do(h, "/exchange", testHost, uri, "", ""); w.Code != 302 {
 		t.Fatalf("t non-token tak boleh memakai jatah: %d", w.Code)
 	}
+	// Token Gate di urutan pertama + 4 token-shaped lain (total 5): tetap 401.
+	uri = "/?t=" + goodTok + "&" + strings.Join(q[:4], "&")
+	isDenied(t, do(h, "/exchange", testHost, uri, "", ""))
+}
+
+// Putaran perbaikan 9, butir 2: cookie akses sah untuk link yang sama diteruskan ke service; bila dipakai
+// ulang, respons 302 bersih TANPA Set-Cookie baru.
+func TestExchangeReusesValidSessionNoNewCookie(t *testing.T) {
+	h, f := newDev("gate_s")
+	f.reuse = true
+	w := do(h, "/exchange", testHost, "/p?a=1&t="+goodTok, "gate_s", goodSID)
+	if w.Code != 302 || w.Header().Get("Location") != "/p?a=1" {
+		t.Fatalf("want 302 /p?a=1, got %d %q", w.Code, w.Header().Get("Location"))
+	}
+	if sc := w.Header().Get("Set-Cookie"); sc != "" {
+		t.Fatalf("tak boleh ada Set-Cookie saat sesi dipakai ulang: %q", sc)
+	}
+	if len(f.curSeen) != 1 || f.curSeen[0] != goodSID {
+		t.Fatalf("cookie akses tidak diteruskan: %v", f.curSeen)
+	}
+	// Tanpa cookie: sesi baru + Set-Cookie.
+	w = do(h, "/exchange", testHost, "/?t="+goodTok, "", "")
+	if w.Code != 302 || w.Header().Get("Set-Cookie") == "" {
+		t.Fatalf("tanpa cookie harus sesi baru: %d %q", w.Code, w.Header().Get("Set-Cookie"))
+	}
+	// Dua cookie akses: ditolak (tidak diteruskan sebagai sesi).
+	r := httptest.NewRequest("GET", "/exchange", nil)
+	r.Header.Set("X-Forwarded-Host", testHost)
+	r.Header.Set("X-Original-URI", "/?t="+goodTok)
+	r.Header.Add("Cookie", "gate_s="+goodSID+"; gate_s="+goodSID)
+	ww := httptest.NewRecorder()
+	h.ServeHTTP(ww, r)
+	isDenied(t, ww)
 }
 
 // Putaran perbaikan 3, butir 5: galat DB saat memeriksa token -> 401 di /_auth dan /exchange (tidak diloloskan),

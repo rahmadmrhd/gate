@@ -103,7 +103,7 @@ func Load(path string) (Config, error) {
 		c.OwnerCookie = "gate_owner"
 	}
 	if c.AccessCookie == "" {
-		c.AccessCookie = "gate_s"
+		c.AccessCookie = "__Host-gate_s" // awalan __Host-: browser mewajibkan Secure, Path=/, tanpa Domain
 	}
 	for name, v := range map[string]string{"owner_cookie": c.OwnerCookie, "access_cookie": c.AccessCookie} {
 		if !validCookieName(v) {

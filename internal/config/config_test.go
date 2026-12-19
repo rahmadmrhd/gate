@@ -94,7 +94,7 @@ func TestLoadDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if c.PortMin != 3000 || c.PortMax != 9999 || c.MaxRunning != 8 || c.GateHost != "gate.x.com" ||
-		c.OwnerCookie != "gate_owner" || c.AccessCookie != "gate_s" ||
+		c.OwnerCookie != "gate_owner" || c.AccessCookie != "__Host-gate_s" ||
 		len(c.ExcludeDirs) != 1 || c.ExcludeDirs[0] != ".wt" {
 		t.Errorf("bawaan salah: %+v", c)
 	}

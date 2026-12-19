@@ -359,13 +359,14 @@ func (r *Runner) portFor(ctx context.Context, project string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	if ok {
+	// Port lama yang tak sah (blocklist/di luar rentang) tak pernah dipakai lagi, walau sedang
+	// dipakai proses lain: diganti port baru (putaran 9, butir 1). Port sah yang sedang dipakai
+	// tetap ErrPortInUse.
+	if ok && r.allowed(old) {
 		if listening[old] {
 			return 0, fmt.Errorf("%w: %d", ErrPortInUse, old)
 		}
-		if r.allowed(old) {
-			return old, nil
-		}
+		return old, nil
 	}
 	for c := r.portMin; c <= r.portMax; c++ {
 		if err := ctx.Err(); err != nil {

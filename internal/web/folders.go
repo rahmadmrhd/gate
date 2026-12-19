@@ -125,8 +125,9 @@ func (g *gate) commands(ctx context.Context, p projects.Project) ([]commandJSON,
 func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
 	ctx := r.Context()
 	out := []any{}
-	// Satu scan listener dipakai dua kali: melewati port riwayat project mati yang kini dipakai proses lain
-	// dan baris manual (setelah loop). Scan gagal -> tak ada yang dilewati (perilaku lama).
+	// Satu scan listener dipakai tiga kali: status project (StatusAllWith), melewati port riwayat project mati yang
+	// kini dipakai proses lain, dan baris manual (setelah loop). Scan gagal -> tak ada yang dilewati (perilaku lama).
+	// Snapshot ini membuat respons konsisten, tetapi data bisa sudah lewat beberapa detik saat pemilik menekan tombol.
 	ls, scanErr := g.scan(ctx)
 	if scanErr != nil {
 		slog.Warn("scan listener", "err", scanErr)

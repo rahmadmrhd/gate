@@ -103,6 +103,16 @@ const chosen = {}; // nama folder -> id perintah yang dipilih (bertahan antar re
 // BEGIN refresh-logic (diuji lewat node; jangan memakai DOM di blok ini)
 let refreshing = null; // promise refresh yang sedang jalan (dipakai ulang oleh pemanggil lain)
 
+// Nomor urut refresh: hasil DAN galat refresh lama (mis. yang dilepas refreshFresh karena menggantung) diabaikan bila
+// sudah ada refresh yang lebih baru, supaya data lama tidak menimpa data baru.
+let refreshSeq = 0;
+async function doRefresh() {
+  const seq = ++refreshSeq;
+  let data;
+  try { data = await loadAll(); } catch (e) { if (seq === refreshSeq) onRefreshError(e); return; }
+  if (seq === refreshSeq) applyRefresh(data);
+}
+
 function refresh() {
   if (!refreshing) {
     const p = doRefresh().finally(() => { if (refreshing === p) refreshing = null; }); // jangan menghapus refresh yang lebih baru
@@ -127,19 +137,23 @@ async function refreshFresh() {
 }
 // END refresh-logic
 
-async function doRefresh() {
-  try {
-    const [list, links] = await Promise.all([api('GET', '/api/folders'), api('GET', '/api/links')]);
-    if (!Array.isArray(list) || !Array.isArray(links)) throw new Error('respons server tidak valid');
-    folders = list;
-    $('login').hidden = true;
-    $('app').hidden = false;
-    renderFolders();
-    renderLinks(links);
-    if ($('custom-dialog').open) renderCustomList();
-  } catch (e) {
-    if (e.status === 401) showLogin(); else setMsg(e.message);
-  }
+async function loadAll() {
+  const [list, links] = await Promise.all([api('GET', '/api/folders'), api('GET', '/api/links')]);
+  if (!Array.isArray(list) || !Array.isArray(links)) throw new Error('respons server tidak valid');
+  return { list, links };
+}
+
+function applyRefresh({ list, links }) {
+  folders = list;
+  $('login').hidden = true;
+  $('app').hidden = false;
+  renderFolders();
+  renderLinks(links);
+  if ($('custom-dialog').open) renderCustomList();
+}
+
+function onRefreshError(e) {
+  if (e.status === 401) showLogin(); else setMsg(e.message);
 }
 
 // Polling hanya saat tab terlihat dan sudah login.

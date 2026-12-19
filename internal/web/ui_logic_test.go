@@ -132,8 +132,8 @@ func TestUITimeoutsExceedServerLimits(t *testing.T) {
 	}
 }
 
-// Putaran 13, G3: refresh yang menggantung dilepas setelah batas tunggu, refresh berikutnya benar-benar baru,
-// dan penyelesaian refresh lama tidak menghapus refresh yang lebih baru.
+// Putaran 13 G3 + putaran 14 M2/M3: refresh yang menggantung dilepas; refresh berikutnya benar-benar baru; hasil dan
+// galat refresh lama diabaikan; selesainya refresh lama tidak menghapus refresh yang lebih baru.
 func TestUIRefreshFreshReleasesStaleRefresh(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -143,26 +143,49 @@ func TestUIRefreshFreshReleasesStaleRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	js := "const REFRESH_WAIT_MS = 30;\nlet calls = 0, releaseStale;\n" +
-		"function doRefresh() { calls++; if (calls === 1) return new Promise((r) => { releaseStale = r; }); return Promise.resolve(); }\n" +
-		block(t, string(b), "refresh-logic") + `
+	js := "const REFRESH_WAIT_MS = 30;\n" + `
+let loads = 0; const hang = new Set([1, 3, 4]); const ctl = {}; const applied = []; const errors = [];
+function loadAll() {
+  const n = ++loads;
+  if (hang.has(n)) return new Promise((res, rej) => { ctl[n] = { res, rej }; });
+  return Promise.resolve({ id: n });
+}
+function applyRefresh(d) { applied.push(d.id); }
+function onRefreshError(e) { errors.push(e.message); }
+` + block(t, string(b), "refresh-logic") + `
 const assert = require('assert');
+const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 (async () => {
-  refresh();                                   // refresh #1 menggantung
-  assert.strictEqual(calls, 1);
+  refresh();                                   // #1 menggantung
+  assert.strictEqual(loads, 1);
   await refreshFresh();                        // menunggu #1 sampai batas, melepasnya, lalu refresh baru (#2)
-  assert.strictEqual(calls, 2, 'refresh kedua harus benar-benar baru');
-  assert.strictEqual(refreshing, null, 'tidak ada refresh tersisa setelah #2 selesai');
-  refresh();                                   // refresh #3 sedang berjalan...
+  assert.strictEqual(loads, 2, 'refresh kedua harus benar-benar baru');
+  assert.deepStrictEqual(applied, [2]);
+  assert.strictEqual(refreshing, null);
+
+  refresh();                                   // #3 menggantung dan kini menjadi refresh berjalan
   const p3 = refreshing;
-  releaseStale();                              // ...saat #1 yang basi akhirnya selesai
-  await new Promise((r) => setTimeout(r, 5));
-  assert.strictEqual(refreshing === null || refreshing === p3, true);
+  assert.strictEqual(loads, 3);
+  ctl[1].res({ id: 1 });                       // #1 yang basi akhirnya selesai
+  await tick();
+  assert.strictEqual(refreshing, p3, 'selesainya refresh lama tidak boleh menghapus refresh yang lebih baru');
+  assert.deepStrictEqual(applied, [2], 'hasil refresh lama harus diabaikan');
+  ctl[3].res({ id: 3 });
+  await tick();
+  assert.deepStrictEqual(applied, [2, 3]);
+  assert.strictEqual(refreshing, null);
+
+  refresh();                                   // #4 menggantung
+  await refreshFresh();                        // dilepas; #5 berhasil
+  assert.deepStrictEqual(applied, [2, 3, 5]);
+  ctl[4].rej(new Error('galat lama'));         // galat refresh lama: diabaikan
+  await tick();
+  assert.deepStrictEqual(errors, [], 'galat refresh lama harus diabaikan');
+
   // Tanpa refresh berjalan: tepat satu refresh baru.
-  await within(refreshing);
-  const before = calls;
+  const before = loads;
   await refreshFresh();
-  assert.strictEqual(calls, before + 1);
+  assert.strictEqual(loads, before + 1);
 })().catch((e) => { console.error(e); process.exit(1); });
 `
 	if out, err := exec.Command(node, "-e", js).CombinedOutput(); err != nil {

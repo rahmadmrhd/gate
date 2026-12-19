@@ -539,7 +539,7 @@ func TestBlockedStateNotShareableFromUI(t *testing.T) {
 	}
 }
 
-func TestFoldersUsesStatusAllOnce(t *testing.T) {
+func TestFoldersUsesStatusAllWithOnce(t *testing.T) {
 	e := newGate(t)
 	c := e.login(t)
 	for _, n := range []string{"a", "b", "c", "d"} {
@@ -551,7 +551,7 @@ func TestFoldersUsesStatusAllOnce(t *testing.T) {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 	if e.run.allN != 1 || e.run.statusN != 0 || scans != 1 {
-		t.Fatalf("StatusAll=%d Status=%d scan=%d, harus 1/0/1", e.run.allN, e.run.statusN, scans)
+		t.Fatalf("StatusAllWith=%d Status=%d scan=%d, harus 1/0/1", e.run.allN, e.run.statusN, scans)
 	}
 }
 

@@ -427,8 +427,8 @@ func TestConcurrentStartSameProjectOnlyOneWins(t *testing.T) {
 	}
 }
 
-// R11: StatusAll memindai sekali untuk semua project.
-func TestStatusAllScansOnce(t *testing.T) {
+// R11: StatusAllWith membaca semua project dari SATU snapshot tanpa memindai sendiri.
+func TestStatusAllWithUsesOneSnapshot(t *testing.T) {
 	fs := &fakeScan{}
 	var calls atomic.Int32
 	scan := func(c context.Context) ([]discover.Listener, error) {
@@ -446,9 +446,10 @@ func TestStatusAllScansOnce(t *testing.T) {
 	pidB := r.Status(ctx(), "b").PID
 	fs.set(discover.Listener{Port: fp.get("b"), Addr: "127.0.0.1", PID: pidB})
 	calls.Store(0)
-	all := r.StatusAll(ctx())
+	ls, err := scan(ctx()) // satu pindaian oleh pemanggil
+	all := r.StatusAllWith(ls, err)
 	if c := calls.Load(); c != 1 {
-		t.Fatalf("scan dipanggil %d kali, mau 1", c)
+		t.Fatalf("scan dipanggil %d kali, mau 1 (milik pemanggil)", c)
 	}
 	if len(all) != 3 {
 		t.Fatalf("len=%d: %+v", len(all), all)
@@ -459,13 +460,13 @@ func TestStatusAllScansOnce(t *testing.T) {
 	if _, ok := all["tak-pernah"]; ok {
 		t.Fatal("project tak dikenal tidak boleh ada")
 	}
-	// Status tunggal tetap sama dengan entri StatusAll.
+	// Status tunggal tetap sama dengan entri StatusAllWith.
 	if one := r.Status(ctx(), "b"); !reflect.DeepEqual(one, all["b"]) {
-		t.Fatalf("Status %+v != StatusAll %+v", one, all["b"])
+		t.Fatalf("Status %+v != StatusAllWith %+v", one, all["b"])
 	}
 }
 
-func TestStatusAllNoScanWhenAllExited(t *testing.T) {
+func TestStatusAllWithExitedNeedsNoListeners(t *testing.T) {
 	fs := &fakeScan{}
 	var calls atomic.Int32
 	r := New(4, func(c context.Context) ([]discover.Listener, error) { calls.Add(1); return fs.scan(c) }, newFakePorts(), tMin, tMax, nil)
@@ -475,8 +476,8 @@ func TestStatusAllNoScanWhenAllExited(t *testing.T) {
 	}
 	waitFor(t, "exited", func() bool { return r.Status(ctx(), "p").State == StateExited })
 	calls.Store(0)
-	if all := r.StatusAll(ctx()); all["p"].State != StateExited || calls.Load() != 0 {
-		t.Fatalf("all=%+v calls=%d", all, calls.Load())
+	if all := r.StatusAllWith(nil, errors.New("scan gagal")); all["p"].State != StateExited || calls.Load() != 0 {
+		t.Fatalf("exited tak bergantung pada galat pindai: all=%+v calls=%d", all, calls.Load())
 	}
 }
 

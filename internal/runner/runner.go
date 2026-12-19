@@ -538,29 +538,14 @@ func (r *Runner) Status(ctx context.Context, project string) Status {
 	return r.statusOf(project, p, func() ([]discover.Listener, error) { return r.scan(ctx) })
 }
 
-// StatusAll membaca keadaan semua project yang dikenal runner dengan SATU kali pindai (dan tidak
-// memindai sama sekali bila semuanya sudah exited). Project yang tak pernah dijalankan tidak ada di map;
-// pemanggil memakai zero Status (= stopped). Key = nama project.
-func (r *Runner) StatusAll(ctx context.Context) map[string]Status {
-	var (
-		once sync.Once
-		ls   []discover.Listener
-		err  error
-	)
-	return r.statusAll(func() ([]discover.Listener, error) {
-		once.Do(func() { ls, err = r.scan(ctx) })
-		return ls, err
-	})
-}
-
-// StatusAllWith seperti StatusAll tetapi memakai snapshot listener milik pemanggil (tanpa memindai lagi), supaya
-// status dan data lain dalam satu request berasal dari satu pindaian yang sama. scanErr diperlakukan sama
-// dengan galat pindai (project yang belum exited -> starting + catatan).
+// StatusAllWith membaca keadaan semua project yang dikenal runner dari snapshot listener milik pemanggil
+// (hasil SATU kali pindai; runner tidak memindai lagi), supaya status dan data lain dalam satu request berasal
+// dari pindaian yang sama. Project yang tak pernah dijalankan tidak ada di map; pemanggil memakai zero Status
+// (= stopped). Key = nama project. scanErr diperlakukan sebagai galat pindai (project yang belum exited ->
+// starting + catatan). Snapshot hanya membuat respons konsisten; ia tidak mencegah proses yang baru listen
+// sesudah pindai (lihat batasan di spek, putaran 14).
 func (r *Runner) StatusAllWith(ls []discover.Listener, scanErr error) map[string]Status {
-	return r.statusAll(func() ([]discover.Listener, error) { return ls, scanErr })
-}
-
-func (r *Runner) statusAll(scan func() ([]discover.Listener, error)) map[string]Status {
+	scan := func() ([]discover.Listener, error) { return ls, scanErr }
 	snap := r.snapshot()
 	out := make(map[string]Status, len(snap))
 	for name, p := range snap {
@@ -649,11 +634,13 @@ func (r *Runner) Stop(ctx context.Context, project string) error {
 	return nil
 }
 
-// MaxStopDuration dan MaxRestartDuration: batas atas lama Stop dan Restart di server (eskalasi SIGTERM -> SIGKILL
-// lalu, untuk Restart, ditambah batas Start). UI memakai batas waktu request yang lebih besar dari ini (tes di
-// internal/web membandingkan app.js dengan konstanta ini).
+// MaxStopDuration dan MaxRestartDuration: PERKIRAAN batas atas lama Stop dan Restart di server, dipakai UI untuk
+// menentukan batas waktu request (tes di internal/web membandingkan app.js dengan konstanta ini). Terdiri dari
+// eskalasi SIGTERM -> SIGKILL (stopGrace + killWait + 1 dtk batas terminate), tunggu pipa log (logSettle), dan
+// margin 1 dtk untuk pindai status dan pekerjaan kecil lain; Restart menambah batas Start. TIDAK termasuk waktu
+// menunggu startMu bila Start/Stop project lain sedang berjalan, jadi ini perkiraan, bukan jaminan.
 const (
-	MaxStopDuration    = defaultStopGrace + killWait + time.Second
+	MaxStopDuration    = defaultStopGrace + killWait + time.Second + logSettle + time.Second
 	MaxRestartDuration = MaxStopDuration + restartStartLimit
 )
 

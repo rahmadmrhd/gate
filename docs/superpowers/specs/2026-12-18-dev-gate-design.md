@@ -670,6 +670,18 @@ Temuan review akhir (semua sesuai spek):
   `/exchange` yang membuang SEMUA bentuk `t` yang dikenali. Pengamanan utama tetap: token di URL hanya sekali tampil dan
   tidak dicatat di log nginx (format tanpa query).
 
+### Putaran perbaikan 15 (2026-12-19, temuan cross-check putaran 13; sesuai spek)
+
+- **H1 Komentar `terminate`.** Dijelaskan hubungan sebenarnya: batas `terminate` = 9 dtk (stopGrace 5 + killWait 3 + 1);
+  `MaxStopDuration` (11 dtk) = batas itu + `logSettle` (closeLog) + margin 1 dtk.
+- **H2 Refresh kedua yang menggantung dilepas.** `refreshFresh` kini melepas refresh barunya sendiri bila melewati
+  `REFRESH_WAIT_MS` (`releaseRefresh`): `refreshing` dikosongkan (poll berikutnya memulai refresh baru, bukan menunggu
+  promise macet) dan `refreshSeq` dinaikkan, sehingga hasil DAN galat refresh macet yang terlambat diabaikan dan tidak
+  menimpa pesan aksi (mis. "Akses ... dicabut"). Pelepasan hanya bila `refreshing` masih refresh itu (dua
+  `refreshFresh` serentak tidak saling melepas). Tes node: `TestUIRefreshFreshReleasesStuckSecondRefresh`,
+  `TestUIRefreshFreshConcurrentCallersShareNewRefresh`; tiga mutasi (hapus `releaseRefresh(next)`, hapus `refreshSeq++`,
+  hapus guard) masing-masing membuat tes gagal.
+
 ### Keamanan (poin yang wajib dipenuhi)
 
 - Token dihapus dari URL lewat redirect; `Referrer-Policy: no-referrer` pada respons penukaran;

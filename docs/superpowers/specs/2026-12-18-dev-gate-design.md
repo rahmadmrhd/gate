@@ -383,9 +383,8 @@ Tugasnya:
 3. **Gagal menulis DB menunda percobaan ulang (C).** Galat `AddListenPort` menjadwalkan percobaan ulang 30
    detik untuk port yang gagal dan membatalkan sisa batch, supaya DB yang macet tidak menambah waktu tunggu
    (maks 3 detik) pada tiap poll. Tes: `TestListenWriteFailureBacksOff` (jam palsu).
-4. **Tidak ada baris "manual" ganda (D).** `runner.Status` punya field baru `Listen` (semua port loopback
-   sah milik grup project); `/api/folders` menandai semuanya sebagai milik folder, bukan hanya `Status.Port`.
-   Tes: `TestExternalRowsHideAllGroupListeners`.
+4. ~~**Tidak ada baris "manual" ganda (D).**~~ **DICABUT di putaran 6** (lihat "Putaran perbaikan 6", butir 1):
+   menandai semua `Status.Listen` sebagai milik folder membuat port kedua project yang running hilang dari UI.
 5. **Cabut semua akses melanjutkan semua port (E).** UI memakai `Promise.allSettled`: semua port dicoba
    walau ada yang gagal, lalu pesan menyebut port yang gagal (beserta alasannya) dan yang berhasil.
 6. **E2E h2 lebih ketat (F).** Tes GET HTTP/2 tanpa Content-Length menunggu curl benar-benar selesai,
@@ -399,6 +398,34 @@ Tugasnya:
    terakhir" dibetulkan. (d) `docs/INSTALL.md` langkah 7: `grep -rn default_server /etc/nginx/` sebelum
    memasang catch-all, dan dampak ke site lain (`duplicate default server`; perilaku "server pertama jadi
    default" berubah menjadi penolakan).
+
+#### Putaran perbaikan 6 (2026-12-19; temuan review putaran 5 yang sudah diverifikasi; dikerjakan implementer, bukan keputusan baru pemilik)
+
+1. **Butir D putaran 5 dibatalkan (I1).** `/api/folders` kembali menandai hanya `Status.Port` sebagai milik
+   folder (seperti sebelum putaran 5), dan field `runner.Status.Listen` dihapus (tidak ada pemakai lain:
+   pencatatan riwayat memakai daftar lokal di `statusOf`). Alasan: dengan semua listener grup ditandai milik
+   folder, port kedua project yang running tidak punya baris mana pun, sehingga tidak bisa dibuka, dibagikan,
+   atau dicabut dari UI. Sekarang port kedua tampil sebagai baris "manual" (nama project, `ports=[port]`)
+   yang bisa Buka/Bagikan/Cabut; harganya: baris tampil terpisah dari baris project. Tes:
+   `TestSecondPortOfRunningProjectShownAsOpenableRow` (menggantikan `TestExternalRowsHideAllGroupListeners`).
+2. **Port yang tergeser lalu kembali dicatat ulang segera (M1).** Tiap poll `noteListens` membuang entri
+   `noted` untuk port yang tidak listen pada poll itu (juga saat tidak ada yang listen). Tes:
+   `TestDisplacedPortRecordedAgainWhenItReturns`.
+3. **Penguras lama dilepas sebelum proses baru lahir (M2).** `Start` memanggil `closeLog` proses lama
+   SEBELUM `cmd.Start()` (proses lama pasti sudah selesai di titik itu). Jeda menunggu penguras (sampai ~1,2
+   detik bila ada penulis lepas) tidak lagi berlangsung saat proses baru sudah hidup tetapi belum terdaftar,
+   jadi tidak ada proses tak terlacak bila Stop datang di tengah jeda itu. `startMu` tetap dipegang selama
+   jeda (tidak dikurangi). Tes: `TestRestartSpawnsNewProcessAfterOldLogReleased`.
+4. **Stop menutup penguras sebelum menghapus entri (M3).** `Stop` memanggil `closeLog` SEBELUM
+   `delete(r.procs, ...)`, sehingga `Start` yang datang segera sesudahnya masih melihat proc lama dan ikut
+   menunggu penguranya; log tidak tercampur. Tes: `TestStartRightAfterStopDoesNotMixLog`.
+5. **Pesan cabut-akses tidak tertimpa (M4).** `revokeAll` memanggil `refresh()` dulu, baru menulis pesan
+   (gagal per port, atau "Akses ke port ... dicabut").
+6. **E2E h2 jujur (M5).** Batas tunggu curl h2 diturunkan ke ~3 detik (penolakan dini selesai seketika);
+   pemeriksaan status 413/401 dan file sementara tetap.
+7. **INSTALL langkah 7 (M6).** Pemeriksaan `default_server` memakai
+   `sudo nginx -T 2>/dev/null | grep -E '^# configuration file|default_server'` (mencakup berkas `include`
+   di luar `sites-enabled`).
 
 **Masih terbuka (menunggu pemilik; sengaja tidak dikerjakan di putaran 5):** (a) batas jumlah `t` yang
 diperiksa per request (`maxTokenChecks`, putaran 3 butir 4) saat ini melewatkan sisanya sebagai parameter app;

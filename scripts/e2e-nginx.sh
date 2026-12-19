@@ -255,12 +255,12 @@ head -c 2097152 /dev/zero | curl -s -o "$T/h2out" -w '%{http_code}' --http2-prio
   -X GET -T - -H "Host: $DEVH" "$U/upload" > "$T/h2code" 2>/dev/null &
 UPL=$!
 PIDS+=("$UPL")
-for i in $(seq 1 40); do # sampai 10 detik; unggahan penuh 2 MB @400k butuh ~5 detik bila TIDAK ditolak dini
+for i in $(seq 1 12); do # sampai ~3 detik; ditolak dini selesai seketika, unggahan penuh 2 MB @400k butuh ~5 detik
   [ -z "$(tmp_body_fds)" ] || { kill "$UPL" 2>/dev/null; fail "GET HTTP/2 tanpa Content-Length tanpa akses menulis body ke file sementara nginx"; }
   kill -0 "$UPL" 2>/dev/null || break
   sleep 0.25
 done
-if kill -0 "$UPL" 2>/dev/null; then kill "$UPL" 2>/dev/null; fail "curl h2 GET+body tidak selesai (nginx tidak menolak dini)"; fi
+if kill -0 "$UPL" 2>/dev/null; then kill "$UPL" 2>/dev/null; fail "curl h2 GET+body belum selesai setelah ~3 detik (nginx tidak menolak dini)"; fi
 wait "$UPL" 2>/dev/null || true
 H2S=$(cat "$T/h2code")
 case "$H2S" in 413|401) ;; *) fail "GET HTTP/2 tanpa Content-Length tanpa akses harus 413 atau 401, dapat [$H2S]" ;; esac

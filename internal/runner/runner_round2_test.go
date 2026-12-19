@@ -11,7 +11,7 @@ import (
 )
 
 // Putaran perbaikan 2, butir 1: app mengabaikan env PORT dan listen di port lain -> port itu dicatat,
-// bertahan setelah stop, dan PortsOf mengembalikan port tetap + port listen terakhir.
+// bertahan setelah stop, dan PortsOf mengembalikan port tetap + port listen yang tercatat.
 func TestPortsOfIncludesLastListenPortAfterStop(t *testing.T) {
 	r, fs, fp := newTest(t, 4)
 	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30", ""); err != nil {

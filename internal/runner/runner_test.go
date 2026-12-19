@@ -27,6 +27,7 @@ type fakePorts struct {
 	m         map[string]int
 	listen    map[string][]int // port listen, paling baru dulu
 	listenErr error            // bila diisi, ListenPorts dan AddListenPort gagal dengan galat ini
+	addCalls  int              // jumlah panggilan AddListenPort (termasuk yang gagal)
 }
 
 func newFakePorts() *fakePorts { return &fakePorts{m: map[string]int{}, listen: map[string][]int{}} }
@@ -43,6 +44,7 @@ func (f *fakePorts) ListenPorts(_ context.Context, p string) ([]int, error) {
 func (f *fakePorts) AddListenPort(_ context.Context, p string, port int) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.addCalls++
 	if f.listenErr != nil {
 		return f.listenErr
 	}

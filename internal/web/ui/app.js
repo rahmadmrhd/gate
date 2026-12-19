@@ -211,10 +211,16 @@ async function revokeLink(id) {
 async function revokeAll(ports) {
   if (!confirm('Cabut semua akses ke port ' + ports.join(', ') + '?')) return;
   setMsg('');
-  try {
-    for (const port of ports) await api('POST', '/api/ports/' + port + '/revoke-all', {});
-    await refresh();
-  } catch (e) { setMsg(e.message); }
+  // Lanjutkan semua port walau ada yang gagal, lalu laporkan mana yang berhasil dan mana yang gagal.
+  const res = await Promise.allSettled(ports.map((port) => api('POST', '/api/ports/' + port + '/revoke-all', {})));
+  const okPorts = ports.filter((_, i) => res[i].status === 'fulfilled');
+  const failed = ports.map((port, i) => ({ port, r: res[i] })).filter((x) => x.r.status === 'rejected');
+  if (failed.some((x) => x.r.reason && x.r.reason.status === 401)) { showLogin(); return; }
+  if (failed.length) {
+    setMsg('Gagal mencabut port ' + failed.map((x) => x.port + ' (' + ((x.r.reason && x.r.reason.message) || 'galat') + ')').join(', ') +
+      (okPorts.length ? '; berhasil: ' + okPorts.join(', ') : '') + '.');
+  }
+  await refresh();
 }
 
 // ---- dialog bagikan ----

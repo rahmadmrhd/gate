@@ -64,8 +64,9 @@ func TestPortsOfReturnsSeveralListenPorts(t *testing.T) {
 		t.Fatal(err)
 	}
 	ps := r.PortsOf(ctx(), "p")
-	if len(ps) != 3 || ps[0] != fixed || !(ps[1] == b && ps[2] == a) {
-		t.Fatalf("PortsOf=%v, mau [%d %d %d]", ps, fixed, b, a)
+	// Port yang ditampilkan (a, listener pertama) dicatat paling akhir, jadi paling baru (putaran 5, butir A).
+	if len(ps) != 3 || ps[0] != fixed || !(ps[1] == a && ps[2] == b) {
+		t.Fatalf("PortsOf=%v, mau [%d %d %d]", ps, fixed, a, b)
 	}
 	// Port listen yang sama dengan port tetap tidak menggandakan hasil.
 	if err := fp.AddListenPort(ctx(), "p", fixed); err != nil {
@@ -101,6 +102,8 @@ func TestListenPortsAccumulateAcrossRestarts(t *testing.T) {
 // bagian yang bisa dibaca, dan pencatatan yang gagal diulang pada poll berikutnya.
 func TestPortStoreErrorsAreLogged(t *testing.T) {
 	r, fs, fp := newTest(t, 4)
+	clock := time.Now()
+	r.now = func() time.Time { return clock }
 	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30", ""); err != nil {
 		t.Fatal(err)
 	}
@@ -122,8 +125,9 @@ func TestPortStoreErrorsAreLogged(t *testing.T) {
 			t.Fatalf("log kurang %q:\n%s", want, out)
 		}
 	}
-	// DB pulih: poll berikutnya mencatat ulang (kegagalan tidak dianggap sudah tercatat).
+	// DB pulih: setelah jeda coba-ulang, poll berikutnya mencatat ulang (kegagalan tidak dianggap tercatat).
 	fp.listenErr = nil
+	clock = clock.Add(listenRetry + time.Second)
 	r.Status(ctx(), "p")
 	if got, _ := fp.ListenPorts(ctx(), "p"); len(got) != 1 || got[0] != other {
 		t.Fatalf("tidak dicatat ulang: %v", got)

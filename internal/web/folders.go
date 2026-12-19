@@ -117,7 +117,7 @@ func (g *gate) commands(ctx context.Context, p projects.Project) ([]commandJSON,
 func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
 	ctx := r.Context()
 	out := []any{}
-	owned := map[int]bool{} // port milik folder yang sedang running/blocked
+	owned := map[int]bool{} // port milik folder yang sedang running/blocked, termasuk semua listener loopback grupnya
 	if g.cfg.ProjectsRoot != "" {
 		ps, err := projects.Scan(g.cfg.ProjectsRoot, g.cfg.ExcludeDirs)
 		if err != nil {
@@ -138,6 +138,10 @@ func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
 			}
 			if (st.State == runner.StateRunning || st.State == runner.StateBlocked) && st.Port > 0 {
 				owned[st.Port] = true
+			}
+			// Semua listener loopback milik grup project ini (bukan hanya Status.Port) bukan "manual".
+			for _, lp := range st.Listen {
+				owned[lp] = true
 			}
 			port, ports := st.Port, []int{}
 			if st.Port > 0 {

@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -443,7 +444,7 @@ func TestStatusAllScansOnce(t *testing.T) {
 		t.Fatal("project tak dikenal tidak boleh ada")
 	}
 	// Status tunggal tetap sama dengan entri StatusAll.
-	if one := r.Status(ctx(), "b"); one != all["b"] {
+	if one := r.Status(ctx(), "b"); !reflect.DeepEqual(one, all["b"]) {
 		t.Fatalf("Status %+v != StatusAll %+v", one, all["b"])
 	}
 }

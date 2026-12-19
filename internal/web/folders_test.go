@@ -28,7 +28,7 @@ type fakeRunner struct {
 	calls   []runCall
 	status  map[string]runner.Status
 	ports   map[string]int // port tetap tersimpan (PortsOf)
-	listen  map[string]int // port listen terakhir tersimpan (PortsOf)
+	listen  map[string]int // satu port listen tersimpan (PortsOf)
 	err     error
 	statusN int // jumlah panggilan Status
 	allN    int // jumlah panggilan StatusAll
@@ -839,7 +839,7 @@ func TestLogStreamLimit16(t *testing.T) {
 	}
 }
 
-// Butir 1: stopped/exited -> ports memuat port tetap DAN port listen terakhir; port tampilan = port tetap.
+// Butir 1: stopped/exited -> ports memuat port tetap DAN port listen tersimpan; port tampilan = port tetap.
 func TestFolderJSONPortsIncludeLastListenWhenStopped(t *testing.T) {
 	e := newGate(t)
 	c := e.login(t)
@@ -882,5 +882,37 @@ func TestRunnerClosedIs503(t *testing.T) {
 	w := e.json("POST", "/api/folders/app/start", `{"commandId":"npm:dev"}`, c)
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}
+
+// Putaran 5 D: semua listener loopback milik grup project ditandai owned, jadi tidak muncul lagi sebagai
+// baris "manual" ganda (bukan hanya Status.Port).
+func TestExternalRowsHideAllGroupListeners(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	e.mkProject(t, "app")
+	e.run.status["app"] = runner.Status{Project: "app", State: runner.StateRunning, Port: 3001, Listen: []int{3001, 3050}}
+	e.scan = []discover.Listener{
+		{Port: 3001, Addr: "127.0.0.1", PID: 1, Project: "/x/app"},
+		{Port: 3050, Addr: "127.0.0.1", PID: 1, Project: "/x/app"},
+		{Port: 3060, Addr: "127.0.0.1", PID: 2, Project: "/x/lain"},
+	}
+	w := e.json("GET", "/api/folders", "", c)
+	var got []struct {
+		Name     string `json:"name"`
+		Port     int    `json:"port"`
+		External bool   `json:"external"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	var ext []int
+	for _, f := range got {
+		if f.External {
+			ext = append(ext, f.Port)
+		}
+	}
+	if len(ext) != 1 || ext[0] != 3060 {
+		t.Fatalf("baris manual harus hanya 3060, dapat %v (%s)", ext, w.Body)
 	}
 }

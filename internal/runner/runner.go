@@ -46,7 +46,8 @@ const (
 	killWait          = 3 * time.Second  // tunggu setelah SIGKILL sebelum menyerah
 	logSettle         = time.Second      // tunggu pipa log kosong setelah grup selesai
 	restartStartLimit = 10 * time.Second // batas Start di dalam Restart
-	listenStoreLimit  = 3 * time.Second  // batas waktu menyimpan port listen terakhir
+	listenStoreLimit  = 3 * time.Second  // batas waktu menyimpan satu port listen ke store
+	listenRefresh     = 5 * time.Minute  // port yang masih listen dicatat ulang tiap selang ini (menjaga "seen" tetap baru)
 )
 
 // orphanPoll: selang pemantauan grup yang induknya sudah selesai (var supaya tes bisa mempercepat).
@@ -99,11 +100,11 @@ type proc struct {
 	exitErr            string
 	logRd              *os.File      // ujung baca pipa log
 	logDone            chan struct{} // ditutup saat pipa log habis (semua penulis menutupnya)
-	settleOnce         sync.Once     // settle log + tutup ujung baca hanya sekali (lihat finishLog)
+	settleOnce         sync.Once     // menunggu sisa log hanya sekali (lihat finishLog)
 	gone               chan struct{} // ditutup saat pgid dinolkan (grup terbukti kosong)
 	goneOnce           sync.Once
 	notedMu            sync.Mutex
-	noted              map[int]bool // port listen sah yang sudah dicatat ke store (agar tidak menulis tiap poll)
+	noted              map[int]time.Time // port listen sah (selain port tetap) -> kapan terakhir dicatat ke store (agar tidak menulis tiap poll)
 }
 
 func (p *proc) parentDone() bool {
@@ -154,7 +155,8 @@ func (p *proc) settleLog(d time.Duration) {
 // berikutnya tidak menunggu lagi, jadi proses yang lepas grup (setsid) tapi masih memegang stdout tidak
 // membuat tiap poll status menunggu. Ujung baca pipa SENGAJA tidak ditutup di sini: menutupnya membuat
 // proses lepas itu mati kena SIGPIPE pada tulisan berikutnya. Goroutine penguras di Start terus menguras
-// (ke ring log) sampai semua penulis menutup pipa, atau sampai closeLog (Stop / Start ulang project).
+// (ke ring log) sampai semua penulis menutup pipa (lalu menutup ujung baca sendiri, supaya FD tidak
+// tertahan per project exited), atau sampai closeLog (Stop / Start ulang project).
 func (p *proc) finishLog() {
 	p.settleOnce.Do(func() { p.settleLog(logSettle) })
 }
@@ -257,14 +259,16 @@ func (r *Runner) PortsOf(ctx context.Context, project string) []int {
 	return out
 }
 
-// noteListen mencatat port listen sah (yang BEDA dari port tetap) ke store, hanya saat belum tercatat oleh
-// proc ini (bukan tiap poll). Catatan lama tidak dihapus saat app kembali memakai port tetap, supaya link di
-// port lama tetap bisa dicabut; store sendiri membatasi jumlahnya per project.
+// noteListen mencatat port listen sah (yang BEDA dari port tetap) ke store: saat pertama terlihat oleh proc
+// ini, lalu dicatat ulang tiap listenRefresh selama port itu masih listen (bukan tiap poll). Pencatatan ulang
+// menjaga port yang masih dipakai tidak tergeser dari riwayat terbatas (store.MaxListenPorts) oleh port lain.
+// Catatan lama tidak dihapus saat app kembali memakai port tetap, supaya link di port lama tetap bisa dicabut.
 func (r *Runner) noteListen(project string, p *proc, port int) {
+	now := r.now()
 	p.notedMu.Lock()
-	done := p.noted[port]
+	last, done := p.noted[port]
 	p.notedMu.Unlock()
-	if port <= 0 || done {
+	if port <= 0 || (done && now.Sub(last) < listenRefresh) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), listenStoreLimit)
@@ -275,9 +279,9 @@ func (r *Runner) noteListen(project string, p *proc, port int) {
 	}
 	p.notedMu.Lock()
 	if p.noted == nil {
-		p.noted = map[int]bool{}
+		p.noted = map[int]time.Time{}
 	}
-	p.noted[port] = true
+	p.noted[port] = now
 	p.notedMu.Unlock()
 }
 
@@ -404,7 +408,8 @@ func (r *Runner) Start(ctx context.Context, project, dir string, argv []string, 
 	p.pgid.Store(int32(cmd.Process.Pid))
 	lb := r.logFor(project)
 	go func() {
-		_, _ = io.Copy(lb, pr) // berhenti saat semua penulis menutup pipa, atau saat closeLog
+		_, _ = io.Copy(lb, pr) // berhenti saat semua penulis menutup pipa (EOF), atau saat closeLog
+		pr.Close()             // EOF: lepas FD (closeLog menutup lebih awal; Close ganda tidak berbahaya)
 		lb.flush()
 		close(p.logDone)
 	}()
@@ -478,7 +483,7 @@ func (r *Runner) statusOf(project string, p *proc, scan func() ([]discover.Liste
 	st.PID, st.Command, st.CommandID, st.Port = p.pid, p.command, p.commandID, p.port
 	pg := int(p.pgid.Load())
 	if p.finished() || pg == 0 {
-		p.finishLog() // semua penulis sudah pergi: tunggu sisa log terbaca (sekali), lalu tutup pipa
+		p.finishLog() // semua penulis sudah pergi: tunggu sisa log terbaca (sekali saja)
 		st.State, st.ExitErr = StateExited, p.exitErr
 		return st
 	}
@@ -508,14 +513,16 @@ func (r *Runner) statusOf(project string, p *proc, scan func() ([]discover.Liste
 			blockedPort = l.Port
 		}
 	}
+	// Port sah selain port tetap dicatat walau port tetap juga listen (app bisa listen di dua port),
+	// supaya "Cabut semua akses" tahu semuanya.
+	for _, v := range valid {
+		r.noteListen(project, p, v)
+	}
 	switch {
 	case ownPort: // utamakan port yang kita minta
-		st.State, st.Port = StateRunning, p.port // sama dengan port tetap: tidak perlu dicatat
+		st.State, st.Port = StateRunning, p.port
 	case len(valid) > 0:
 		st.State, st.Port = StateRunning, valid[0]
-		for _, v := range valid { // app mengabaikan env PORT: catat semuanya supaya "Cabut semua akses" tahu
-			r.noteListen(project, p, v)
-		}
 	case blockedPort > 0:
 		st.State, st.Port = StateBlocked, blockedPort
 	default:

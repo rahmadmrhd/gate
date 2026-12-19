@@ -99,7 +99,7 @@ function externalRow(f) {
 }
 
 // Buka/Bagikan hanya saat project melayani (enabled); "Cabut semua akses" mencabut semua port di `ports`
-// (saat stopped/exited: port tetap DAN port listen terakhir; tetap per-port, bukan per-folder).
+// (saat stopped/exited: port tetap DAN beberapa port listen sah terakhir; tetap per-port, bukan per-folder).
 function actionsFor(name, port, enabled, ports) {
   const box = el('div', undefined, 'actions');
   const revokePorts = ports && ports.length ? ports : (port > 0 ? [port] : []);
@@ -148,7 +148,8 @@ function folderRow(f) {
   const hasCmd = cmds.length > 0;
   box.append(
     button('Jalankan', () => folderAction(f.name, 'start', { commandId: chosen[f.name] }), undefined, active || !hasCmd),
-    button('Stop', () => folderAction(f.name, 'stop', {}), 'danger', !active),
+    // Stop juga aktif saat exited: server idempoten, dan Stop melepas pipa log proses lepas grup (lihat runner.closeLog).
+    button('Stop', () => folderAction(f.name, 'stop', {}), 'danger', !(active || f.state === 'exited')),
     // Restart memakai perintah yang sedang/terakhir jalan (diputuskan server), bukan pilihan dropdown.
     button('Restart', () => folderAction(f.name, 'restart', {}), undefined, !f.commandId),
     button('Log', () => openLog(f.name)),

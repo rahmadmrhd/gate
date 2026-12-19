@@ -62,7 +62,7 @@ type folderJSON struct {
 	Name      string        `json:"name"`
 	State     runner.State  `json:"state"`
 	Port      int           `json:"port"`
-	Ports     []int         `json:"ports"` // port yang dicabut "Cabut semua akses" (stopped/exited: port tetap + listen terakhir)
+	Ports     []int         `json:"ports"` // port yang dicabut "Cabut semua akses" (stopped/exited: port tetap + beberapa port listen sah terakhir)
 	PID       int           `json:"pid"`
 	Note      string        `json:"note"`
 	ExitErr   string        `json:"exitErr"`
@@ -144,7 +144,7 @@ func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
 				ports = append(ports, st.Port)
 			}
 			if st.State == runner.StateStopped || st.State == runner.StateExited {
-				// Port tetap DAN port listen terakhir tersimpan walau project mati (app boleh mengabaikan
+				// Port tetap DAN beberapa port listen sah terakhir tersimpan walau project mati (app boleh mengabaikan
 				// env PORT, dan link dibuat untuk port listen itu), supaya "Cabut semua akses" tetap tepat.
 				if saved := g.runner.PortsOf(ctx, p.Name); len(saved) > 0 {
 					port, ports = saved[0], saved

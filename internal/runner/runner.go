@@ -547,6 +547,30 @@ func (r *Runner) Status(ctx context.Context, project string) Status {
 	return r.statusOf(project, p, func() ([]discover.Listener, error) { return r.scan(ctx) })
 }
 
+// ProjectOfPort mencari project runner yang memiliki port di snapshot listener ls: hanya listener 127.0.0.1 di
+// port itu (alamat lain tak bisa dicapai nginx), dan pemiliknya ditentukan dari grup proses (PGID) listener,
+// sama seperti statusOf; BUKAN dari Status.Port, jadi listener lain di port yang sama (mis. proses project lain di
+// 127.0.0.1 saat project ini hanya blocked di [::1]) tidak salah dikenali. Kosong bila tak ada yang cocok
+// (server manual, project exited, proses di luar grup). Tidak memindai ulang.
+func (r *Runner) ProjectOfPort(ls []discover.Listener, port int) string {
+	snap := r.snapshot()
+	for _, l := range ls {
+		if l.Port != port || l.Addr != "127.0.0.1" || l.PID <= 0 {
+			continue
+		}
+		g, err := syscall.Getpgid(l.PID)
+		if err != nil {
+			continue
+		}
+		for name, p := range snap {
+			if pg := int(p.pgid.Load()); pg != 0 && pg == g && !p.finished() {
+				return name
+			}
+		}
+	}
+	return ""
+}
+
 // StatusAllWith membaca keadaan semua project yang dikenal runner dari snapshot listener milik pemanggil
 // (hasil SATU kali pindai; runner tidak memindai lagi), supaya status dan data lain dalam satu request berasal
 // dari pindaian yang sama. Project yang tak pernah dijalankan tidak ada di map; pemanggil memakai zero Status

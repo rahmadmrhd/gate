@@ -455,8 +455,8 @@ func TestUISessionExpiryDropsPendingUi(t *testing.T) {
 	// revokeLink dan galat share-create memakai actionError (401 -> showLogin).
 	for _, name := range []string{"async function revokeLink", "fail: (e) =>"} {
 		i := strings.Index(src, name)
-		if i < 0 || !strings.Contains(src[i:min(len(src), i+260)], "actionError(e)") {
-			t.Fatalf("%s harus memakai actionError(e)", name)
+		if i < 0 || !strings.Contains(src[i:min(len(src), i+400)], "actionError(e, alive)") {
+			t.Fatalf("%s harus memakai actionError(e, alive)", name)
 		}
 	}
 	js := block(t, src, "msg-logic") + block(t, src, "share-logic") + block(t, src, "session-logic") + `
@@ -485,16 +485,17 @@ dropPendingUi(); assert.strictEqual(closes, 0);
 // S5a: customErrorMsg: 401 = sesi habis (layar login, tanpa pesan); 403 (password salah) dan lainnya = pesan.
 login = 0;
 const e401c = new Error('tidak login'); e401c.status = 401;
-assert.strictEqual(customErrorMsg(e401c), null); assert.strictEqual(login, 1);
+const live = () => true;
+assert.strictEqual(customErrorMsg(e401c, live), null); assert.strictEqual(login, 1);
 const e403 = new Error('password salah'); e403.status = 403;
-assert.strictEqual(customErrorMsg(e403), 'password salah'); assert.strictEqual(login, 1);
-assert.strictEqual(customErrorMsg(new Error('gagal')), 'gagal');
+assert.strictEqual(customErrorMsg(e403, live), 'password salah'); assert.strictEqual(login, 1);
+assert.strictEqual(customErrorMsg(new Error('gagal'), live), 'gagal');
 
 // actionError: 401 -> showLogin, selain itu pesan.
 login = 0;
 const e401 = new Error('tidak login'); e401.status = 401;
-actionError(e401); assert.strictEqual(login, 1);
-setMsg(''); actionError(new Error('gagal'));
+actionError(e401, live); assert.strictEqual(login, 1);
+setMsg(''); actionError(new Error('gagal'), live);
 assert.strictEqual(els.msg.textContent, 'gagal'); assert.strictEqual(login, 1);
 `
 	runNode(t, js)
@@ -504,8 +505,8 @@ assert.strictEqual(els.msg.textContent, 'gagal'); assert.strictEqual(login, 1);
 func TestUICustomSubmitTreatsOnly401AsSessionExpiry(t *testing.T) {
 	src := appJS(t)
 	i := strings.Index(src, "async function customSubmit")
-	if i < 0 || !strings.Contains(src[i:min(len(src), i+900)], "customErrorMsg(e)") {
-		t.Fatal("customSubmit harus memakai customErrorMsg(e)")
+	if i < 0 || !strings.Contains(src[i:min(len(src), i+900)], "customErrorMsg(e, alive)") {
+		t.Fatal("customSubmit harus memakai customErrorMsg(e, alive)")
 	}
 }
 
@@ -579,6 +580,63 @@ const gate = () => { let go; const p = new Promise((r) => { go = r; }); return {
   alive = guardEpoch(); finishFolderAction(alive, new Error('gagal jalan'), refresh);
   assert.strictEqual(els.msg.textContent, 'gagal jalan'); assert.strictEqual(refreshes, 1);
   finishFolderAction(alive, null, refresh); assert.strictEqual(refreshes, 2);
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	runNode(t, js)
+}
+
+// Putaran 19, T4: galat 401 dari sesi LAMA (alive() false) tidak boleh menutup sesi yang baru login, di semua jalur
+// aksi pemilik (openProject, revokeLink, share-create, customSubmit, folderAction).
+func TestUIStale401DoesNotCloseNewSession(t *testing.T) {
+	src := appJS(t)
+	for fn, want := range map[string][]string{
+		"async function openProject":  {"guardEpoch()", "actionError(e, alive)"},
+		"async function revokeLink":   {"guardEpoch()", "actionError(e, alive)", "if (!alive()) return;"},
+		"async function customSubmit": {"guardEpoch()", "customErrorMsg(e, alive)", "if (!alive()) return;"},
+		"async function folderAction": {"guardEpoch()", "finishFolderAction(alive, err,"},
+	} {
+		i := strings.Index(src, fn)
+		if i < 0 {
+			t.Fatalf("%s tidak ada", fn)
+		}
+		body := src[i:min(len(src), i+1100)]
+		if j := strings.Index(body[10:], "\nasync function "); j > 0 {
+			body = body[:j+10]
+		}
+		for _, w := range want {
+			if !strings.Contains(body, w) {
+				t.Fatalf("%s harus memuat %q", fn, w)
+			}
+		}
+	}
+	if strings.Contains(src[strings.Index(src, "async function folderAction"):][:700], "showLogin()") {
+		t.Fatal("folderAction tidak boleh memanggil showLogin() langsung (lewat finishFolderAction yang mengecek alive())")
+	}
+	js := block(t, src, "msg-logic") + block(t, src, "share-logic") + block(t, src, "session-logic") + `
+const assert = require('assert');
+const els = { msg: { textContent: '' }, app: { hidden: false }, 'share-dialog': { open: false }, 'custom-dialog': { open: false } };
+const $ = (id) => els[id];
+function abandonRefreshes() {}
+let login = 0; function showLogin() { login++; dropPendingUi(); }
+const e401 = new Error('tidak login'); e401.status = 401;
+(async () => {
+  // Aksi dimulai di sesi lama, sesi lalu habis dan pemilik login lagi (epoch baru), baru 401 lama tiba.
+  const stale = guardEpoch();
+  dropPendingUi();
+  const fresh = guardEpoch(); login = 0; setMsg('');
+  actionError(e401, stale); assert.strictEqual(login, 0, 'actionError: 401 lama tak boleh showLogin');
+  actionError(new Error('gagal'), stale); assert.strictEqual(els.msg.textContent, '');
+  assert.strictEqual(customErrorMsg(e401, stale), null); assert.strictEqual(login, 0);
+  assert.strictEqual(customErrorMsg(new Error('x'), stale), null);
+  let refreshes = 0; const refresh = () => { refreshes++; };
+  finishFolderAction(stale, e401, refresh); assert.strictEqual(login, 0, 'folderAction: 401 lama'); assert.strictEqual(refreshes, 0);
+  // Sesi sekarang: 401 -> layar login (tanpa refresh); galat lain -> pesan + refresh.
+  finishFolderAction(fresh, e401, refresh); assert.strictEqual(login, 1); assert.strictEqual(refreshes, 0);
+  const f2 = guardEpoch(); setMsg('');
+  finishFolderAction(f2, new Error('gagal jalan'), refresh);
+  assert.strictEqual(els.msg.textContent, 'gagal jalan'); assert.strictEqual(refreshes, 1);
+  login = 0; const f3 = guardEpoch(); actionError(e401, f3); assert.strictEqual(login, 1);
+  assert.strictEqual(customErrorMsg(e401, guardEpoch()), null); assert.strictEqual(login, 2);
 })().catch((e) => { console.error(e); process.exit(1); });
 `
 	runNode(t, js)

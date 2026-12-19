@@ -35,13 +35,14 @@ type fakeRunner struct {
 	allN    int                 // jumlah panggilan StatusAllWith
 	allLs   []discover.Listener // snapshot listener yang diteruskan ke StatusAllWith
 	allErr  error
+	owner   map[int]string // port -> project (ProjectOfPort)
 	history []string
 	live    chan string
 	cancels int
 }
 
 func newFakeRunner() *fakeRunner {
-	return &fakeRunner{status: map[string]runner.Status{}, ports: map[string]int{}, listen: map[string]int{}, live: make(chan string, 8)}
+	return &fakeRunner{status: map[string]runner.Status{}, owner: map[int]string{}, ports: map[string]int{}, listen: map[string]int{}, live: make(chan string, 8)}
 }
 
 func (f *fakeRunner) rec(op, project, dir string, argv []string, shell, commandID string) error {
@@ -85,6 +86,11 @@ func (f *fakeRunner) StatusAllWith(ls []discover.Listener, scanErr error) map[st
 		out[k] = v
 	}
 	return out
+}
+func (f *fakeRunner) ProjectOfPort(_ []discover.Listener, port int) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.owner[port]
 }
 func (f *fakeRunner) PortsOf(_ context.Context, p string) []int {
 	f.mu.Lock()
@@ -986,7 +992,7 @@ func TestStoppedProjectPortsIncludeHistoryEvenIfInUse(t *testing.T) {
 	}
 }
 
-// Putaran 13, G2: satu snapshot listener per request /api/folders dipakai untuk status, port yang dilewati,
+// Putaran 13, G2: satu snapshot listener per request /api/folders dipakai untuk status,
 // dan baris manual (scan dipanggil tepat 1x dan hasilnya yang sama diteruskan ke runner).
 func TestFoldersUsesSingleListenerSnapshot(t *testing.T) {
 	e := newGate(t)

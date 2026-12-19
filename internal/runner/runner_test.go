@@ -558,3 +558,34 @@ func TestStartMissingBinaryFails(t *testing.T) {
 		t.Fatalf("got %+v", st)
 	}
 }
+
+// Putaran 19, T1: pemilik port ditentukan dari grup proses listener 127.0.0.1, bukan dari Status.Port.
+func TestProjectOfPortUsesProcessGroupOfLoopbackListener(t *testing.T) {
+	r, _, _ := newTest(t, 4)
+	if err := r.Start(ctx(), "a", t.TempDir(), nil, "sleep 30", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx(), "b", t.TempDir(), nil, "sleep 30", ""); err != nil {
+		t.Fatal(err)
+	}
+	pa, pb := r.Status(ctx(), "a").PID, r.Status(ctx(), "b").PID
+	ls := []discover.Listener{
+		{Port: 5173, Addr: "::1", PID: pa},                // a hanya di ::1 (blocked)
+		{Port: 5173, Addr: "127.0.0.1", PID: pb},          // b di loopback port yang sama
+		{Port: 3002, Addr: "127.0.0.1", PID: pa},          // port kedua a
+		{Port: 7000, Addr: "127.0.0.1", PID: os.Getpid()}, // proses di luar runner
+		{Port: 7001, Addr: "127.0.0.1", PID: 0},           // PID tak terbaca
+	}
+	for port, want := range map[int]string{5173: "b", 3002: "a", 7000: "", 7001: "", 9999: ""} {
+		if got := r.ProjectOfPort(ls, port); got != want {
+			t.Fatalf("port %d: got %q, mau %q", port, got, want)
+		}
+	}
+	// Project yang sudah berhenti tidak lagi memiliki port.
+	if err := r.Stop(ctx(), "b"); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.ProjectOfPort(ls, 5173); got != "" {
+		t.Fatalf("project exited masih dianggap pemilik: %q", got)
+	}
+}

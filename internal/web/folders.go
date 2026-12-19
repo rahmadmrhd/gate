@@ -35,6 +35,7 @@ type projectRunner interface {
 	CommandID(project string) string
 	StatusAllWith(ls []discover.Listener, scanErr error) map[string]runner.Status
 	PortsOf(ctx context.Context, project string) []int
+	ProjectOfPort(ls []discover.Listener, port int) string
 	Subscribe(project string) (history []string, live <-chan string, cancel func())
 }
 

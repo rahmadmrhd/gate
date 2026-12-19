@@ -22,7 +22,6 @@ import (
 	"devgate/internal/links"
 	"devgate/internal/ownerauth"
 	"devgate/internal/projects"
-	"devgate/internal/runner"
 	"devgate/internal/store"
 )
 
@@ -402,28 +401,24 @@ func (g *gate) revokeAll(w http.ResponseWriter, r *http.Request, _ string) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": n})
 }
 
-// projectNameFor mencari nama folder project runner untuk port: (1) project yang kini running/blocked di port itu,
-// (2) project yang folder-nya memuat cwd listener loopback di port itu. Kosong bila tak diketahui (mis. server
-// manual di luar folder project); link tetap sah dan tetap dikenali lewat cwd-nya.
+// projectNameFor mencari nama folder project runner untuk port dari SATU snapshot listener: (1) pemilik listener
+// 127.0.0.1 di port itu lewat grup proses (runner.ProjectOfPort; bukan Status.Port dan tanpa state blocked, jadi
+// link server lain di port yang sama tidak salah tercatat), (2) project yang folder-nya memuat cwd listener itu.
+// Kosong bila tak diketahui (mis. server manual di luar folder project); link tetap sah dan tetap dikenali lewat cwd.
 func (g *gate) projectNameFor(ctx context.Context, port int) string {
 	ls, err := g.scan(ctx)
 	if err != nil {
 		return ""
 	}
-	for name, st := range g.runner.StatusAllWith(ls, nil) {
-		if (st.State == runner.StateRunning || st.State == runner.StateBlocked) && st.Port == port {
-			return name
-		}
+	if name := g.runner.ProjectOfPort(ls, port); name != "" {
+		return name
 	}
 	if g.cfg.ProjectsRoot == "" {
 		return ""
 	}
 	cwd := ""
-	for _, l := range ls {
-		if l.Port == port && l.Addr == "127.0.0.1" && l.Project != "" {
-			cwd = l.Project
-			break
-		}
+	for _, l := range discover.Eligible(ls, func(p int) bool { return p == port }) {
+		cwd = l.Project // Eligible memilih soket yang punya project bila ada
 	}
 	if cwd == "" {
 		return ""

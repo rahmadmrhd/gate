@@ -95,7 +95,10 @@ Tugasnya:
 
 ### Model data (SQLite)
 
-- `links`: `id`, `port`, `project` (folder kerja proses saat link dibuat), `label`, `token_hash` (SHA-256 dari token acak 32 byte), `kind`
+- `links`: `id`, `port`, `project` (folder kerja proses saat link dibuat), `project_name` (nama folder project runner pemilik
+  listener saat link dibuat, putaran 18-19; `''` bila tak diketahui: server manual, link yang dibuat sebelum kolom ada;
+  dipakai pencabutan dari baris project; migrasi `ALTER TABLE ... ADD COLUMN` otomatis dan idempoten di `store.Open`,
+  link lama berisi `''`), `label`, `token_hash` (SHA-256 dari token acak 32 byte), `kind`
   (`share` | `owner`), `created_at`, `expires_at` (= dibuat + 24 jam), `token_expires_at` (batas
   penukaran token: 60 detik untuk `owner`, sama dengan `expires_at` untuk `share`), `token_used_at`
   (diisi saat token sekali pakai ditukar; penukaran atomik lewat satu `UPDATE ... WHERE
@@ -716,13 +719,16 @@ tanpa project (diperluas ke `discover.Eligible` dan `Lookup` di putaran 18, S2).
 mengirim `{"project": <nama folder>}` ke `POST /api/ports/{port}/revoke-all`; server mencocokkan `links.project`
 (jalur cwd penuh) dengan folder project di `projects_root` (jalur itu sendiri atau subfoldernya `dir/...`; `dir` sudah
 jalur nyata hasil `projects.Resolve`): `Store.RevokeByPortAndProject`, `links.Service.RevokeProject`. (Putaran 18, R1: juga
-dengan nama project tercatat; R6: tanpa `EvalSymlinks` di service.) Awalan nama mirip
+dengan nama project tercatat, diisi lewat pemilik listener berdasar grup proses, putaran 19; R6: tanpa `EvalSymlinks` di service.) Awalan nama mirip
 (`app` vs `appx`) tidak cocok; folder tak dikenal -> 404 tanpa mencabut apa pun; project tanpa link -> `revoked: 0`.
 Baris manual dan body `{}` tetap per port (semua link di port itu). Alasan: port listen tidak unik antar project, dan
 mencabut dari baris A tidak boleh mematikan link B yang hanya kebetulan memakai port riwayat yang sama (risiko "cabut
 lintas project" ditutup, termasuk saat kedua project berhenti). Batasan yang diketahui (DIPERSEMPIT di putaran 18, R1): app yang cwd-nya di luar folder
 project kini tercabut lewat nama project yang tercatat di link; yang tetap tak tercabut dari baris project hanya link LAMA
-(dibuat sebelum kolom nama ada) dan link server manual dengan cwd di luar folder; cabut lewat baris manual port itu.
+(dibuat sebelum kolom nama ada) dan link server manual dengan cwd di luar folder. Jalur mencabutnya (putaran 19, T3;
+baris manual TIDAK selalu ada: ia hanya tampil selama ada listener, jadi tak ada saat server berhenti): (a) link `share`:
+tombol **Cabut** per link di daftar "Link aktif" (selalu tampil, juga saat server berhenti); (b) link `owner` (tak ada di
+daftar): tunggu server listen lagi lalu pakai baris manual port itu, tunggu kedaluwarsa 24 jam, atau `gate revoke-all`.
 Butir spek "Cabut semua akses tepat sasaran" (putaran 2 butir 1) sudah diubah. Tes: `TestRevokeAllByProjectOnlyTouchesThatProjectsLinks`
 (dua project, link A tidak tercabut saat cabut dari B; subfolder; nama mirip; tanpa link; 404; per port),
 `TestRevokeByPortAndProject`, `TestUIRevokeAllSendsProjectOnlyFromProjectRows` (tes symlink service dipindah di putaran 18, R6).
@@ -750,12 +756,14 @@ Temuan reviewer (tiap klaim diverifikasi di kode lebih dulu):
 **R1 (keputusan pemilik 2026-12-19, disetujui pemilik produk): simpan nama project pada link.** Tabel `links` mendapat kolom
 `project_name TEXT NOT NULL DEFAULT ''` (migrasi `ALTER TABLE` otomatis dan idempoten pada database lama; link lama bernama
 kosong). Diisi saat link dibuat (share lewat `POST /api/links`, owner lewat `POST /api/open`) oleh `gate.projectNameFor`:
-(1) project runner yang kini running/blocked di port itu, atau (2) project yang folder-nya memuat cwd listener 127.0.0.1 di
-port itu; tak diketahui -> kosong. Pencabutan dari baris project (`RevokeProject`/`RevokeByPortAndProject`) mencocokkan cwd
+(1) pemilik listener 127.0.0.1 di port itu lewat grup proses (`Runner.ProjectOfPort`, putaran 19, lihat bawah), atau
+(2) project yang folder-nya memuat cwd listener itu; tak diketahui -> kosong. Keduanya dari SATU snapshot listener
+(satu scan). Pencabutan dari baris project (`RevokeProject`/`RevokeByPortAndProject`) mencocokkan cwd
 (folder atau subfolder) ATAU nama project (nama kosong tak pernah cocok). Alasan: link untuk app yang cwd-nya di luar folder
 project tidak lagi lolos dari tombol baris project. UI membaca `revoked` dari respons (jumlah dari server, juga untuk per port);
 bila semua port berhasil tetapi total 0 menulis "Tidak ada akses aktif untuk dicabut." alih-alih mengaku "dicabut".
-Batasan yang tersisa: link lama tanpa nama dan link server manual dengan cwd di luar folder (cabut lewat baris manual port itu).
+Batasan yang tersisa: link lama tanpa nama dan link server manual dengan cwd di luar folder; jalur cabutnya tiga (daftar
+"Link aktif" untuk share; owner: baris manual saat server listen lagi, kedaluwarsa 24 jam, atau `gate revoke-all`), lihat K4.
 Tes: `TestRevokeByPortAndProjectName`, `TestOpenMigratesLinksWithoutProjectName`, `TestRevokeProjectMatchesCwdOrRecordedName`,
 `TestLinkRecordsProjectName`, `TestRevokeAllByProjectMatchesRecordedNameOutsideFolder`, `TestCreateLinkRecordsProjectName`,
 `TestUIRevokeLogic`.
@@ -773,7 +781,10 @@ sebelum menulis pesan atau me-refresh di tiga jalur: pesan pertama `revokeAll` (
 `late()` dialog Bagikan (`lateShare`), dan `folderAction` (`finishFolderAction`). Tulis ulang pesan revokeAll tetap memakai
 `actionSeq` juga. Tes node `TestUIActionsFinishingAfterLoginScreenWriteNothing` (aksi yang selesai sesudah `showLogin`) dengan
 tujuh mutasi; satu pemeriksaan (`alive()` pada tulis ulang) setara secara perilaku dengan `actionSeq++` di `dropPendingUi`
-sehingga tidak ada mutasi yang membedakannya (pertahanan berlapis).
+sehingga tidak ada mutasi yang membedakannya (pertahanan berlapis). Dilengkapi di putaran 19 (T4): `openProject`,
+`revokeLink`, `customSubmit`, dan galat share-create juga menangkap `guardEpoch()` dan memakai `actionError(e, alive)` /
+`customErrorMsg(e, alive)`; `folderAction` menyerahkan 401 ke `finishFolderAction`, yang mengecek `alive()` SEBELUM
+`showLogin()`. Jadi 401 milik sesi lama yang tiba sesudah pemilik login lagi tidak menutup sesi yang baru.
 
 **R4 Dokumen.** Komentar `app.js` ("per-port" -> per port dan project), butir "Aturan akses/Link owner" (spek), urutan upgrade
 (stop devgate, `revoke-all`, reload nginx, baru start devgate; sesuai INSTALL dan Q1 putaran 17), dan checklist (butir cabut
@@ -799,6 +810,31 @@ putaran 17 yang menyebut 401 di dialog custom "bisa berarti password salah" KELI
 salah. Niat spek tetap: sesi habis menutup dialog dan membuka layar login. Kini `customSubmit` memakai `customErrorMsg(e)`:
 401 -> `showLogin()` (tanpa pesan), selain itu (termasuk 403) pesan di `#custom-msg`. Tes: `TestUICustomSubmitTreatsOnly401AsSessionExpiry`,
 `TestUISessionExpiryDropsPendingUi`.
+
+### Putaran perbaikan 19 (2026-12-19, review atas putaran 18)
+
+**T1+T2 (keputusan pemilik 2026-12-19, disetujui pemilik produk): pemilik port dicari lewat grup proses listener.**
+`projectNameFor` putaran 18 menebak dari `Status.Port` (satu port per project) dan menerima state `blocked`. Akibatnya
+link B di `127.0.0.1:5173` bisa tercatat bernama A (A `blocked` di `[::1]:5173`), dan port kedua project multi-port
+tak bernama. Diganti `Runner.ProjectOfPort(ls, port)`: hanya listener `127.0.0.1` di port itu (alamat lain tak bisa
+dicapai nginx), PID-nya dipetakan ke project lewat PGID (`syscall.Getpgid`, sama dengan `statusOf`) pada project yang
+belum exited; tanpa `Status.Port`, tanpa `blocked`. `projectNameFor` memindai SEKALI: `ProjectOfPort` dulu, lalu cwd
+(`discover.Eligible` memilih soket berproject) dipetakan ke folder project. Alasan: nama tercatat dipakai mencabut link,
+jadi salah nama bisa mencabut link project lain atau gagal mencabut. Batasan yang tersisa: server manual di luar folder
+dan link lama tanpa nama (lihat K4); proses yang listen sesudah snapshot dan sebelum link dibuat tak dikenali (nama kosong,
+link tetap sah). Tes: `TestProjectOfPortUsesProcessGroupOfLoopbackListener` (mutasi tanpa cek alamat terbunuh; tanpa
+`!finished()` setara karena proses yang berhenti gagal `Getpgid`), `TestProjectNameFromListenerOwnerNotStatusPort`
+(::1 + 127.0.0.1: link B tak bernama A dan tak tercabut dari baris A; port kedua `multi` bernama benar; port tak dikenal
+runner kosong), `TestCreateLinkRecordsProjectName`.
+
+**T3 Jalur cabut link lama tanpa nama saat server berhenti.** Ditulis di K4 dan R1 (di atas) dan di checklist: share lewat
+daftar "Link aktif"; owner lewat baris manual saat server listen lagi, kedaluwarsa 24 jam, atau `gate revoke-all`. Klaim
+"cabut lewat baris manual port itu" dihapus karena baris manual tak ada saat tak ada listener.
+
+**T4** `uiEpoch` di semua jalur aksi pemilik (lihat R3 putaran 18, sudah diperluas). Tes
+`TestUIStale401DoesNotCloseNewSession` (enam mutasi terbunuh).
+
+**T5** Kolom `links.project_name` ditambahkan ke "Model data". **T6** Komentar tes folder tak lagi menyebut "port yang dilewati".
 
 ### Keamanan (poin yang wajib dipenuhi)
 

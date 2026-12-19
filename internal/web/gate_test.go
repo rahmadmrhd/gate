@@ -674,7 +674,7 @@ func TestRevokeAllByProjectViaSymlinkInsideRoot(t *testing.T) {
 	}
 }
 
-// Putaran 18, R1: link yang dibuat lewat API mencatat nama project dari runner (running di port itu) atau dari cwd
+// Putaran 18, R1 (putaran 19, T1): link yang dibuat lewat API mencatat nama project dari pemilik listener (grup proses) atau dari cwd
 // listener di bawah folder project; tak diketahui -> kosong.
 func TestCreateLinkRecordsProjectName(t *testing.T) {
 	e := newGate(t)
@@ -682,7 +682,7 @@ func TestCreateLinkRecordsProjectName(t *testing.T) {
 	dirApp := e.mkProject(t, "app")
 	e.mkProject(t, "jalan")
 	realApp, _ := filepath.EvalSymlinks(dirApp)
-	e.run.status["jalan"] = runner.Status{Project: "jalan", State: runner.StateRunning, Port: 3001}
+	e.run.owner[3001] = "jalan" // pemilik listener 127.0.0.1:3001 lewat grup proses
 	e.scan = []discover.Listener{
 		{Port: 3000, Addr: "127.0.0.1", PID: 1, Project: realApp + "/web"},  // cwd di subfolder project app
 		{Port: 3001, Addr: "127.0.0.1", PID: 2, Project: "/srv/luar/jalan"}, // runner: running di 3001
@@ -703,5 +703,44 @@ func TestCreateLinkRecordsProjectName(t *testing.T) {
 	}
 	if got["p3000"] != "app" || got["p3001"] != "jalan" || got["p4000"] != "" {
 		t.Fatalf("nama project tercatat: %v", got)
+	}
+}
+
+// Putaran 19, T1/T2: A blocked di [::1]:5173 dan proses lain (B, bukan milik runner) di 127.0.0.1:5173: link di 5173
+// TIDAK boleh bernama A (Status.Port lama menebak A); pencabutan dari baris A tidak menyentuhnya. Port kedua project
+// multi-port (cwd di luar folder) bernama benar; port tak dikenal runner -> kosong.
+func TestProjectNameFromListenerOwnerNotStatusPort(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	e.mkProject(t, "a")
+	e.mkProject(t, "multi")
+	e.run.status["a"] = runner.Status{Project: "a", State: runner.StateBlocked, Port: 5173}
+	e.run.owner[3002] = "multi" // port kedua multi, cwd di luar folder project
+	e.scan = []discover.Listener{
+		{Port: 5173, Addr: "::1", PID: 10, Project: "/srv/luar/a"},
+		{Port: 5173, Addr: "127.0.0.1", PID: 20, Project: "/srv/b"},
+		{Port: 3002, Addr: "127.0.0.1", PID: 30, Project: "/srv/luar/multi"},
+		{Port: 6000, Addr: "127.0.0.1", PID: 40, Project: "/srv/lain"},
+	}
+	e.mu.Lock()
+	e.probes[5173], e.probes[3002], e.probes[6000] = "/srv/b", "/srv/luar/multi", "/srv/lain"
+	e.mu.Unlock()
+	for _, port := range []string{"5173", "3002", "6000"} {
+		if w := e.json("POST", "/api/links", `{"port":`+port+`,"label":"p`+port+`"}`, c); w.Code != 200 {
+			t.Fatalf("%s: %d %s", port, w.Code, w.Body)
+		}
+	}
+	ls, _ := e.svc.ListShare(context.Background())
+	got := map[string]string{}
+	for _, l := range ls {
+		got[l.Label] = l.ProjectName
+	}
+	if got["p5173"] != "" || got["p3002"] != "multi" || got["p6000"] != "" {
+		t.Fatalf("nama project tercatat: %v", got)
+	}
+	e.run.ports["a"] = 5173
+	w := e.json("POST", "/api/ports/5173/revoke-all", `{"project":"a"}`, c)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"revoked":0`) {
+		t.Fatalf("baris A tidak boleh mencabut link B: %d %s", w.Code, w.Body)
 	}
 }

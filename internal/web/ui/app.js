@@ -50,9 +50,11 @@ async function reportRevoke(alive, seq, msg, refreshFn) {
   if (alive() && seq === actionSeq) setMsg(msg);
 }
 
-// Akhir aksi folder (Jalankan/Stop/Restart): err = galat aksi (atau null).
+// Akhir aksi folder (Jalankan/Stop/Restart): err = galat aksi (atau null). 401 dari sesi LAMA (alive() false) tidak
+// boleh menutup sesi yang baru login; 401 dari sesi sekarang -> layar login tanpa refresh.
 function finishFolderAction(alive, err, refreshFn) {
   if (!alive()) return;
+  if (err && err.status === 401) { showLogin(); return; }
   if (err) setMsg(err.message);
   refreshFn();
 }
@@ -68,7 +70,9 @@ function lateShare(alive, seq, refreshFn) {
 
 // Galat endpoint yang meminta password ulang (custom command): 401 = sesi habis (checkPassword membalas 403 untuk
 // password salah) -> layar login dan tak ada pesan; selain itu pesannya untuk #custom-msg.
-function customErrorMsg(e) {
+// alive = guardEpoch() dari awal aksi: bila sesi sudah berganti, galat lama diabaikan (null, tanpa showLogin).
+function customErrorMsg(e, alive) {
+  if (!alive()) return null;
   if (e.status === 401) { showLogin(); return null; }
   return e.message;
 }
@@ -88,8 +92,10 @@ function dropPendingUi() {
   }
 }
 
-// Galat aksi pemilik: 401 -> layar login; selain itu tampilkan pesannya.
-function actionError(e) {
+// Galat aksi pemilik: 401 -> layar login; selain itu tampilkan pesannya. Galat dari sesi yang sudah berganti
+// (alive() false) diabaikan: 401 lama tidak boleh menutup sesi yang baru login.
+function actionError(e, alive) {
+  if (!alive()) return;
   if (e.status === 401) showLogin(); else setMsg(e.message);
 }
 // END session-logic
@@ -353,8 +359,7 @@ async function folderAction(name, action, body) {
   try {
     await api('POST', '/api/folders/' + encodeURIComponent(name) + '/' + action, body, actionTimeoutMs(action));
   } catch (e) {
-    if (e.status === 401) { showLogin(); return; }
-    err = e;
+    err = e; // 401 ditangani finishFolderAction (hanya bila sesinya masih sama)
   }
   finishFolderAction(alive, err, refreshFresh);
 }
@@ -378,21 +383,27 @@ function renderLinks(list) {
 
 async function openProject(port) {
   startAction();
+  const alive = guardEpoch();
   // Tab dibuka dulu (saat klik) supaya tidak diblokir popup blocker.
   const w = window.open('', '_blank');
   if (w) w.opener = null;
   try {
     const { url } = await api('POST', '/api/open', { port });
-    if (w) w.location = url; else setMsg('Popup diblokir browser.');
+    if (w) w.location = url; else if (alive()) setMsg('Popup diblokir browser.');
   } catch (e) {
     if (w) w.close();
-    if (e.status === 401) showLogin(); else setMsg(e.message);
+    actionError(e, alive);
   }
 }
 
 async function revokeLink(id) {
   startAction();
-  try { await api('DELETE', '/api/links/' + id); await refreshFresh(); } catch (e) { actionError(e); }
+  const alive = guardEpoch();
+  try {
+    await api('DELETE', '/api/links/' + id);
+    if (!alive()) return; // sesi berganti selama menunggu: jangan me-refresh layar login
+    await refreshFresh();
+  } catch (e) { actionError(e, alive); }
 }
 
 async function revokeAll(ports, project) {
@@ -464,7 +475,7 @@ $('share-create').addEventListener('click', () => {
       refreshFresh();
     },
     late: () => lateShare(alive, seq, refreshFresh),
-    fail: (e) => { actionError(e); $('share-dialog').close(); },
+    fail: (e) => { actionError(e, alive); $('share-dialog').close(); },
   });
 });
 
@@ -561,13 +572,15 @@ async function customSubmit(method, path, body) {
   const pw = $('custom-password').value;
   if (!pw) { $('custom-msg').textContent = 'Isi password dulu.'; return; }
   $('custom-msg').textContent = '';
+  const alive = guardEpoch();
   try {
     await api(method, path, Object.assign({}, body, { password: pw }));
+    if (!alive()) return; // sesi berganti selama menunggu: dialog sudah ditutup, jangan sentuh form atau refresh
     resetCustomForm();
     await refreshFresh();
     renderCustomList();
   } catch (e) {
-    const m = customErrorMsg(e);
+    const m = customErrorMsg(e, alive);
     if (m === null) return;
     $('custom-msg').textContent = m;
     $('custom-password').value = '';

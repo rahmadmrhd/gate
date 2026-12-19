@@ -728,12 +728,11 @@ project kini tercabut lewat nama project yang tercatat di link; yang tetap tak t
 (dibuat sebelum kolom nama ada) dan link server manual dengan cwd di luar folder. Jalur mencabutnya (putaran 19, T3;
 baris manual TIDAK selalu ada: ia hanya tampil selama ada listener, jadi tak ada saat server berhenti): (a) link `share`:
 tombol **Cabut** per link di daftar "Link aktif" (selalu tampil, juga saat server berhenti); (b) link `owner` (tak ada di
-daftar): tunggu server listen lagi lalu pakai baris manual port itu, tunggu kedaluwarsa 24 jam, atau `gate revoke-all`.
+daftar): pakai baris manual port itu saat server listen lagi, tetapi baris manual hanya ada bila server di port itu dijalankan di luar Gate atau bukan port utama project yang berjalan (bila folder dijalankan dari Gate dan listen di port itu, port tampil sebagai baris PROJECT dan link lama ber-nama lain tidak tercabut dari sana); selain itu tunggu kedaluwarsa 24 jam atau `gate revoke-all`.
 Batasan lain (putaran 20, V7; diketahui, perilaku tidak diubah): nama folder BUKAN identitas tetap. (a) Folder project
 diganti namanya: link ber-nama lama (`project_name` = nama lama) dan cwd lama tak lagi cocok dengan folder mana pun, jadi
 tak tercabut dari baris project mana pun; jalur cabutnya sama dengan link lama tanpa nama di atas: daftar "Link aktif"
-(share), atau untuk link `owner` (tak ada di daftar) baris manual port itu saat server listen lagi, tunggu kedaluwarsa
-24 jam, atau `gate revoke-all`. (b) Folder BARU dengan nama yang sama dengan project lama: baris project barunya
+(share), atau untuk link `owner` (tak ada di daftar): pakai baris manual port itu saat server listen lagi, tetapi baris manual hanya ada bila server di port itu dijalankan di luar Gate atau bukan port utama project yang berjalan (bila folder dijalankan dari Gate dan listen di port itu, port tampil sebagai baris PROJECT dan link lama ber-nama lain tidak tercabut dari sana); selain itu tunggu kedaluwarsa 24 jam atau `gate revoke-all`. (b) Folder BARU dengan nama yang sama dengan project lama: baris project barunya
 mencabut di port yang sama link yang `project_name`-nya sama ATAU yang cwd-nya di jalur folder itu (link ber-
 `project_name` kosong ikut tercabut lewat cwd). Cabut berlebih yang sempit: hanya port yang dicabut.
 Butir spek "Cabut semua akses tepat sasaran" (putaran 2 butir 1) sudah diubah. Tes: `TestRevokeAllByProjectOnlyTouchesThatProjectsLinks`
@@ -770,7 +769,7 @@ kosong). Diisi saat link dibuat (share lewat `POST /api/links`, owner lewat `POS
 project tidak lagi lolos dari tombol baris project. UI membaca `revoked` dari respons (jumlah dari server, juga untuk per port);
 bila semua port berhasil tetapi total 0 menulis "Tidak ada akses aktif untuk dicabut." alih-alih mengaku "dicabut".
 Batasan yang tersisa: link lama tanpa nama dan link server manual dengan cwd di luar folder; jalur cabutnya tiga (daftar
-"Link aktif" untuk share; owner: baris manual saat server listen lagi, kedaluwarsa 24 jam, atau `gate revoke-all`), lihat K4.
+"Link aktif" untuk share; owner: baris manual hanya bila server di port itu bukan port utama project Gate yang berjalan; selain itu kedaluwarsa 24 jam atau `gate revoke-all`), lihat K4.
 Tes: `TestRevokeByPortAndProjectName`, `TestOpenMigratesLinksWithoutProjectName`, `TestRevokeProjectMatchesCwdOrRecordedName`,
 `TestLinkRecordsProjectName`, `TestRevokeAllByProjectMatchesRecordedNameOutsideFolder`, `TestCreateLinkRecordsProjectName`,
 `TestUIRevokeLogic`.
@@ -870,11 +869,25 @@ gagal `no such table` karena yang menang sudah membuang tabelnya. Kini galat lan
 di-rollback lalu `sqlite_master` diperiksa ulang (`listenPortsRaceOK`): tabel lama sudah tidak ada = sukses; galat lain,
 atau galat saat memeriksa ulang, dikembalikan. Tes `TestMigrateListenPortsRaceIsSuccess` (jalur galat tanpa tabel, galat
 lain tetap dikembalikan, alur normal idempoten; mutasi pemeriksaan ulang terbunuh). Dua proses `Open` sungguhan
-tidak diuji.
+diuji di putaran 22 (X2): goroutine `Open` bersamaan pada satu berkas (lihat "Putaran perbaikan 22").
 **W2** Spek (V4) dan checklist: `project_name` kosong hanya bila B server manual dan cwd-nya di luar folder project mana pun.
 **W3** Spek (K4, catatan V7) dan checklist: folder baru bernama sama mencabut link ber-`project_name` itu ATAU ber-cwd di
 jalurnya; jalur cabut link `owner` untuk folder yang diganti nama disebut.
 **W4** Checklist: butir uji manual "Buka" dengan respons sukses sesudah logout (tab kosong tertutup, URL tidak dibuka).
+
+### Putaran perbaikan 22 (2026-12-19, review Opus atas putaran 21, 2 Minor)
+
+**X1** (dokumen) Jalur cabut link `owner` lewat baris manual tidak selalu ada: baris manual hanya muncul bila port itu bukan
+port utama project yang running/blocked (`folders.go`). Folder Y (ganti nama dari X) yang dijalankan dari Gate dan listen
+di port itu tampil sebagai baris project Y, dan link lama ber-nama X tidak tercabut dari sana. Syarat ditambahkan ke K4
+(butir link lama tanpa nama dan "Batasan lain" (a)), ke R1, dan ke checklist: baris manual hanya ada bila server di port itu
+dijalankan di luar Gate atau bukan port utama project yang berjalan; selain itu tunggu kedaluwarsa 24 jam atau
+`gate revoke-all`. Kode tidak diubah.
+**X2** (tes) `TestConcurrentOpenOnOldListenPortsDB`: 60 putaran x 6 goroutine `Open` bersamaan pada satu berkas DB lama
+(ada `project_listen_ports`); semuanya harus sukses dan riwayat port tetap ada. Mutasi `return moveListenPorts(db)` (tanpa
+`listenPortsRaceOK`) membuat tes gagal ("no such table") di 3 dari 3 percobaan; kode benar lolos 20 kali berturut-turut
+(`-count=20`, masing-masing 60 putaran). Sifatnya peluang untuk menangkap bug (bisa meleset di mesin lain), tetapi tidak
+boleh gagal pada kode benar.
 
 ### Keamanan (poin yang wajib dipenuhi)
 

@@ -713,3 +713,59 @@ func TestMigrateListenPortsRaceIsSuccess(t *testing.T) {
 		t.Fatalf("n=%d err=%v", n, err)
 	}
 }
+
+// Putaran 22, X2: beberapa Open bersamaan pada satu berkas DB lama (masih ada project_listen_ports) harus semuanya
+// sukses, dan riwayat port tetap ada. Mengembalikan listenPortsRaceOK ke `return moveListenPorts(db)` membuat pihak
+// yang kalah balapan gagal "no such table" (sifatnya peluang, jadi diulang banyak putaran).
+func TestConcurrentOpenOnOldListenPortsDB(t *testing.T) {
+	const rounds, opens = 60, 6
+	dir := t.TempDir()
+	for r := 0; r < rounds; r++ {
+		path := filepath.Join(dir, fmt.Sprintf("lama%d.db", r))
+		old, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, q := range []string{
+			`CREATE TABLE project_listen_ports (project TEXT NOT NULL PRIMARY KEY, port INTEGER NOT NULL)`,
+			`INSERT INTO project_listen_ports VALUES ('a', 4000), ('b', 5000)`,
+		} {
+			if _, err := old.Exec(q); err != nil {
+				t.Fatal(err)
+			}
+		}
+		old.Close()
+
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		stores := make([]*Store, opens)
+		errs := make([]error, opens)
+		for i := 0; i < opens; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				stores[i], errs[i] = Open(path)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		for i, err := range errs {
+			if err != nil {
+				t.Fatalf("putaran %d, Open #%d gagal: %v", r, i, err)
+			}
+		}
+		ctx := context.Background()
+		for _, c := range []struct {
+			project string
+			want    string
+		}{{"a", "[4000]"}, {"b", "[5000]"}} {
+			if ps, err := stores[0].ListenPorts(ctx, c.project); err != nil || fmt.Sprint(ps) != c.want {
+				t.Fatalf("putaran %d, riwayat %s: %v %v", r, c.project, ps, err)
+			}
+		}
+		for _, s := range stores {
+			s.Close()
+		}
+	}
+}

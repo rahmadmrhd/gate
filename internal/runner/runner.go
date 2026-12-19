@@ -449,6 +449,7 @@ func (r *Runner) Start(ctx context.Context, project, dir string, argv []string, 
 		lb.flush()
 		close(p.logDone)
 	}()
+	poll := orphanPoll // dibaca di sini (bukan di goroutine) supaya tes yang mengubah orphanPoll tak berlomba dengan goroutine lama
 	go func() {
 		if err := cmd.Wait(); err != nil {
 			p.exitErr = err.Error()
@@ -459,7 +460,7 @@ func (r *Runner) Start(ctx context.Context, project, dir string, argv []string, 
 		if p.finished() {
 			return
 		}
-		tick := time.NewTicker(orphanPoll)
+		tick := time.NewTicker(poll)
 		defer tick.Stop()
 		for {
 			select {

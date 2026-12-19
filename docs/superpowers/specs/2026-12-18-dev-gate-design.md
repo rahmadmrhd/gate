@@ -107,8 +107,10 @@ Tugasnya:
   saat app mengabaikan env `PORT` (lihat "Putaran perbaikan 2", butir 1, "Putaran perbaikan 3", butir 2, dan
   "Putaran perbaikan 4" dan "5" untuk aturan pencatatan: semua listener sah dicatat termasuk saat port
   tetap juga listen; dicatat ulang tiap 5 menit selama masih listen, dan SEMUA yang masih listen dicatat
-  ulang begitu ada port baru; port yang ditampilkan dicatat paling akhir; gagal menulis ke DB menunda
-  percobaan ulang 30 detik).
+  ulang begitu ada port baru; port yang ditampilkan dicatat paling akhir; entri "sudah dicatat" milik port
+  yang tidak listen pada suatu poll dibuang (port yang tergeser lalu kembali dicatat segera); gagal menulis
+  ke DB menunda SEMUA percobaan berikutnya 30 detik per proses, jeda ini tidak ikut terhapus oleh
+  pembuangan entri tadi).
   Menggantikan tabel lama `project_listen_ports` (satu port per project); `store.Open` memigrasikan isinya
   dan membuang tabel lama (idempoten).
 - Token adalah string acak, **bukan** HMAC, karena pencabutan butuh database.
@@ -185,7 +187,10 @@ Tugasnya:
   memori. Maksimum 8 project berjalan bersamaan (konfigurasi). Restart gate menghentikan semua
   proses anak (systemd `KillMode=control-group`); status tidak dipulihkan.
 - **Daftar di UI:** semua folder project (status stopped/starting/running/exited) ditambah
-  listener `127.0.0.1` di luar folder projects (mis. yang dijalankan manual lewat terminal).
+  listener `127.0.0.1` di luar folder projects (mis. yang dijalankan manual lewat terminal), DAN listener
+  `127.0.0.1` kedua milik project yang sedang running (bukan `Status.Port`): ia tampil sebagai baris tambahan
+  bergaya "manual" yang bisa Buka/Bagikan/Cabut (namanya dari folder kerja proses, `discover.DisplayName`,
+  bukan nama project di daftar folder; lihat "Putaran perbaikan 6", butir 1 dan "Putaran perbaikan 7").
 - **Audit:** start, stop, dan perubahan custom command ditulis ke log service (journal).
 - **Port tetap per project (ditambahkan 2026-12-18, disetujui pemilik):** port pertama yang dipilih
   untuk sebuah folder disimpan di SQLite (`project_ports`) dan dipakai di setiap start, supaya
@@ -405,7 +410,8 @@ Tugasnya:
    folder (seperti sebelum putaran 5), dan field `runner.Status.Listen` dihapus (tidak ada pemakai lain:
    pencatatan riwayat memakai daftar lokal di `statusOf`). Alasan: dengan semua listener grup ditandai milik
    folder, port kedua project yang running tidak punya baris mana pun, sehingga tidak bisa dibuka, dibagikan,
-   atau dicabut dari UI. Sekarang port kedua tampil sebagai baris "manual" (nama project, `ports=[port]`)
+   atau dicabut dari UI. Sekarang port kedua tampil sebagai baris "manual" (nama dari folder kerja proses
+   lewat `discover.DisplayName`, bukan nama project di daftar folder; `ports=[port]`)
    yang bisa Buka/Bagikan/Cabut; harganya: baris tampil terpisah dari baris project. Tes:
    `TestSecondPortOfRunningProjectShownAsOpenableRow` (menggantikan `TestExternalRowsHideAllGroupListeners`).
 2. **Port yang tergeser lalu kembali dicatat ulang segera (M1).** Tiap poll `noteListens` membuang entri
@@ -424,8 +430,35 @@ Tugasnya:
 6. **E2E h2 jujur (M5).** Batas tunggu curl h2 diturunkan ke ~3 detik (penolakan dini selesai seketika);
    pemeriksaan status 413/401 dan file sementara tetap.
 7. **INSTALL langkah 7 (M6).** Pemeriksaan `default_server` memakai
-   `sudo nginx -T 2>/dev/null | grep -E '^# configuration file|default_server'` (mencakup berkas `include`
+   `sudo nginx -T 2>/dev/null | grep -E '^# configuration file|default_server'` (diganti di putaran 7, butir 5;
+   mencakup berkas `include`
    di luar `sites-enabled`).
+
+#### Putaran perbaikan 7 (2026-12-19; temuan review putaran 6 yang sudah diverifikasi; dikerjakan implementer, bukan keputusan baru pemilik)
+
+1. **Jeda coba-ulang DB tidak terhapus prune.** Pembuangan entri `noted` (putaran 6, butir 2) ikut menghapus
+   jeda 30 detik setelah gagal tulis, sehingga port yang keluar-masuk memicu tulis tiap poll. Jeda kini
+   disimpan terpisah (`proc.retryUntil`, satu per proses, tidak di-prune; dihapus saat tulis berhasil) dan
+   berlaku untuk seluruh batch. Tes: `TestListenRetryNotResetByPortFlapping` (maksimum 1 percobaan per 30 detik).
+2. **Start yang pasti gagal tidak memutus log lama.** Sebelumnya `closeLog` proses lama (putaran 6) jalan
+   sebelum `cmd.Start()`, sehingga Start gagal (binary tak ada, folder hilang) tetap memutus penulis lepas lama.
+   Kini `Start` membangun `cmd` dan memeriksa dulu `cmd.Err`, path berslash (`exec.LookPath`; relatif dihitung
+   dari folder project), dan `os.Stat(dir)`, baru `closeLog`, lalu `cmd.Start()`. Urutan closeLog-sebelum-Start
+   tetap. Kegagalan `cmd.Start()` yang tak terduga (mis. izin) masih bisa memutus pipa lama. Tes:
+   `TestFailedStartKeepsDetachedWriterAlive`.
+3. **Pesan "Cabut semua akses" tahan timpa.** `refresh()` kini mengembalikan promise yang sedang berjalan.
+   `revokeAll` menulis pesan segera, lalu menunggu refresh yang berjalan (batas 5 detik, `REFRESH_WAIT_MS`),
+   refresh sekali lagi, dan menulis ulang pesannya, sehingga galat poll tidak menimpanya dan GET yang
+   menggantung tidak menahannya.
+4. **Tes M2 tidak flaky.** `TestRestartSpawnsNewProcessAfterOldLogReleased` menunggu isi marker (ditulis
+   atomik) dan membandingkan URUTAN: begitu PID proses baru terlihat, `logDone` proses lama harus sudah tertutup
+   (tanpa `sleep` tipis). Dijalankan `-count=20`.
+5. **INSTALL langkah 7.** Pemeriksaan `default_server` memakai
+   `sudo nginx -T 2>&1 | grep -E '^# configuration file|default_server|\[emerg\]'` (galat konfigurasi tampil),
+   dengan `sudo grep -rn default_server /etc/nginx/` sebagai cadangan bila `nginx -t`/`-T` gagal.
+6. **Dokumen.** Baris tambahan untuk port kedua project running ditulis di "Daftar di UI"; aturan pencatatan
+   riwayat (prune, jeda) di "Model data"; nama baris kedua dikoreksi (folder kerja proses lewat
+   `discover.DisplayName`, bukan nama project) di spek (putaran 6 butir 1) dan `docs/e2e-checklist.md`.
 
 **Masih terbuka (menunggu pemilik; sengaja tidak dikerjakan di putaran 5):** (a) batas jumlah `t` yang
 diperiksa per request (`maxTokenChecks`, putaran 3 butir 4) saat ini melewatkan sisanya sebagai parameter app;

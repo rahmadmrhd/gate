@@ -118,11 +118,34 @@ func Open(path string) (*Store, error) {
 // migrateListenPorts memindahkan tabel lama project_listen_ports (satu port per project) ke
 // project_listen_history (beberapa port per project), lalu membuang tabel lama. Idempoten:
 // tanpa tabel lama tidak melakukan apa-apa; gagal di tengah jalan membatalkan seluruh transaksi.
+// Dua proses yang membuka database lama bersamaan: yang kalah balapan gagal ("no such table") karena yang menang
+// sudah membuang tabelnya; itu sukses (lihat listenPortsRaceOK).
 func migrateListenPorts(db *sql.DB) error {
-	var n int
-	if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'project_listen_ports'`).Scan(&n); err != nil || n == 0 {
+	if has, err := hasListenPortsTable(db); err != nil || !has {
 		return err
 	}
+	return listenPortsRaceOK(db, moveListenPorts(db))
+}
+
+func hasListenPortsTable(db *sql.DB) (bool, error) {
+	var n int
+	err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'project_listen_ports'`).Scan(&n)
+	return n > 0, err
+}
+
+// listenPortsRaceOK: galat migrasi (err) tidak dianggap gagal bila tabel lama sudah tidak ada (proses lain sudah
+// menyelesaikannya); galat lain, atau galat saat memeriksa ulang, dikembalikan.
+func listenPortsRaceOK(db *sql.DB, err error) error {
+	if err == nil {
+		return nil
+	}
+	if has, cerr := hasListenPortsTable(db); cerr == nil && !has {
+		return nil
+	}
+	return err
+}
+
+func moveListenPorts(db *sql.DB) error {
 	tx, err := db.Begin()
 	if err != nil {
 		return err

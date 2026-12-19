@@ -731,9 +731,11 @@ tombol **Cabut** per link di daftar "Link aktif" (selalu tampil, juga saat serve
 daftar): tunggu server listen lagi lalu pakai baris manual port itu, tunggu kedaluwarsa 24 jam, atau `gate revoke-all`.
 Batasan lain (putaran 20, V7; diketahui, perilaku tidak diubah): nama folder BUKAN identitas tetap. (a) Folder project
 diganti namanya: link ber-nama lama (`project_name` = nama lama) dan cwd lama tak lagi cocok dengan folder mana pun, jadi
-tak tercabut dari baris project mana pun; cabut lewat daftar "Link aktif" (share) atau `gate revoke-all`. (b) Folder BARU
-dengan nama yang sama dengan project lama: baris project barunya mencocokkan `project_name` link lama di port yang sama
-dan mencabutnya (cabut berlebih yang sempit: hanya port yang dicabut dan hanya link ber-nama itu).
+tak tercabut dari baris project mana pun; jalur cabutnya sama dengan link lama tanpa nama di atas: daftar "Link aktif"
+(share), atau untuk link `owner` (tak ada di daftar) baris manual port itu saat server listen lagi, tunggu kedaluwarsa
+24 jam, atau `gate revoke-all`. (b) Folder BARU dengan nama yang sama dengan project lama: baris project barunya
+mencabut di port yang sama link yang `project_name`-nya sama ATAU yang cwd-nya di jalur folder itu (link ber-
+`project_name` kosong ikut tercabut lewat cwd). Cabut berlebih yang sempit: hanya port yang dicabut.
 Butir spek "Cabut semua akses tepat sasaran" (putaran 2 butir 1) sudah diubah. Tes: `TestRevokeAllByProjectOnlyTouchesThatProjectsLinks`
 (dua project, link A tidak tercabut saat cabut dari B; subfolder; nama mirip; tanpa link; 404; per port),
 `TestRevokeByPortAndProject`, `TestUIRevokeAllSendsProjectOnlyFromProjectRows` (tes symlink service dipindah di putaran 18, R6).
@@ -854,10 +856,25 @@ baris A ikut mencabut link B itu (cabut berlebih sempit) atau baris B tak mengen
 **V3** `migrateLinkProjectName`: galat `duplicate column name` (dua proses `Open` bersamaan) dianggap sukses
 (`addLinkProjectName`, tes `TestAddLinkProjectNameDuplicateColumnIsSuccess`).
 **V4** Checklist: klaim `project_name` kosong untuk proses B hanya berlaku bila cwd B di LUAR folder project; bila cwd B di
-folder project C, namanya C.
+folder project C, namanya C. (Dipersempit di putaran 21, W2: kosong hanya bila B server MANUAL, bukan dijalankan dari
+Gate, dan cwd-nya di luar folder project mana pun; bila B dijalankan dari Gate, nama = project B lewat grup proses,
+`ProjectOfPort`.)
 **V5** Komentar `folders.go` tak lagi menyebut `inUse`. **V6** Catatan S5a memakai `customErrorMsg(e, alive)`.
 **V7** (hanya dokumen; pemilik menyetujui pengerjaan temuan sesuai spek) batasan nama folder bukan identitas tetap
 ditambahkan ke K4 (di atas) dan ke checklist.
+
+### Putaran perbaikan 21 (2026-12-19, review Opus atas putaran 20, semua Minor)
+
+**W1** `migrateListenPorts`: dua `Open` bersamaan pada database lama yang masih punya `project_listen_ports` -> yang kalah
+gagal `no such table` karena yang menang sudah membuang tabelnya. Kini galat langkah pemindahan (`moveListenPorts`)
+di-rollback lalu `sqlite_master` diperiksa ulang (`listenPortsRaceOK`): tabel lama sudah tidak ada = sukses; galat lain,
+atau galat saat memeriksa ulang, dikembalikan. Tes `TestMigrateListenPortsRaceIsSuccess` (jalur galat tanpa tabel, galat
+lain tetap dikembalikan, alur normal idempoten; mutasi pemeriksaan ulang terbunuh). Dua proses `Open` sungguhan
+tidak diuji.
+**W2** Spek (V4) dan checklist: `project_name` kosong hanya bila B server manual dan cwd-nya di luar folder project mana pun.
+**W3** Spek (K4, catatan V7) dan checklist: folder baru bernama sama mencabut link ber-`project_name` itu ATAU ber-cwd di
+jalurnya; jalur cabut link `owner` untuk folder yang diganti nama disebut.
+**W4** Checklist: butir uji manual "Buka" dengan respons sukses sesudah logout (tab kosong tertutup, URL tidak dibuka).
 
 ### Keamanan (poin yang wajib dipenuhi)
 

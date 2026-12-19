@@ -670,3 +670,46 @@ func TestAddLinkProjectNameDuplicateColumnIsSuccess(t *testing.T) {
 		t.Fatal("galat selain duplicate column harus dikembalikan")
 	}
 }
+
+// Putaran 21, W1: dua Open bersamaan pada DB lama: yang kalah balapan gagal "no such table" karena tabel lama sudah
+// dibuang yang menang; itu sukses. Galat lain tetap dikembalikan.
+func TestMigrateListenPortsRaceIsSuccess(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	// Tanpa tabel lama, langkah pemindahan gagal (jalur yang dialami pihak yang kalah).
+	moveErr := moveListenPorts(st.db)
+	if moveErr == nil {
+		t.Fatal("moveListenPorts tanpa tabel lama harus gagal")
+	}
+	if err := listenPortsRaceOK(st.db, moveErr); err != nil {
+		t.Fatalf("tabel lama sudah tidak ada = sukses: %v", err)
+	}
+	if err := listenPortsRaceOK(st.db, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Tabel lama masih ada: galat dikembalikan apa adanya.
+	if _, err := st.db.Exec(`CREATE TABLE project_listen_ports (project TEXT NOT NULL PRIMARY KEY, port INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("galat lain")
+	if err := listenPortsRaceOK(st.db, boom); !errors.Is(err, boom) {
+		t.Fatalf("galat harus dikembalikan, dapat %v", err)
+	}
+	// Alur normal tetap memigrasikan dan idempoten.
+	if _, err := st.db.Exec(`INSERT INTO project_listen_ports VALUES ('a', 4000)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateListenPorts(st.db); err != nil {
+		t.Fatal(err)
+	}
+	if err := migrateListenPorts(st.db); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := st.db.QueryRow(`SELECT count(*) FROM project_listen_history WHERE project='a' AND port=4000`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+}

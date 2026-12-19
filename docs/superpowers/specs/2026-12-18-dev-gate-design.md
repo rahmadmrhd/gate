@@ -610,6 +610,32 @@ Temuan review akhir (semua sesuai spek):
 - **O5** Spek: penjelasan cookie ganda dan `TrimSpace` diluruskan (putaran 2, 3, 6) sesuai putaran 10.
 - **O6** Komentar `serve` dan `revokeAllCmd` dipisah di `cmd/gate/main.go`.
 
+### Putaran perbaikan 13 (2026-12-19, temuan review akhir putaran 5-11; semua sesuai spek)
+
+- **G1 Batas waktu per endpoint.** `api()` menerima `timeoutMs` opsional. GET dan endpoint cepat tetap 8 dtk
+  (`API_TIMEOUT_MS`); Stop 15 dtk (`STOP_TIMEOUT_MS`) dan Restart 30 dtk (`RESTART_TIMEOUT_MS`) karena server sah
+  memakai sampai ~9 dtk (SIGTERM 5 + SIGKILL 3 + 1) dan ~19 dtk (Stop + batas Start 10). Konstanta server
+  diekspor sebagai `runner.MaxStopDuration` dan `runner.MaxRestartDuration`; tes membandingkan `app.js` dengan
+  keduanya. `REFRESH_WAIT_MS` tetap diturunkan dari `API_TIMEOUT_MS` (refresh hanya berisi GET). Pesan galat
+  menyebut batas yang dipakai. Tes: `TestUITimeoutsExceedServerLimits`, `TestUIApiBodyTimeoutIsError`.
+- **G2 Satu snapshot listener per request.** `/api/folders` memindai SEKALI; hasilnya dipakai untuk `inUse`
+  (port yang dilewati), baris manual, dan status lewat `Runner.StatusAllWith(listeners, scanErr)` (`StatusAll`
+  tetap ada untuk pemanggil lain dan memindai sendiri). Mencegah port project yang baru jalan ikut dicabut karena
+  dua pindaian beda waktu. Tes: `TestFoldersUsesSingleListenerSnapshot`, `TestStatusAllWithDoesNotScan`.
+- **G3 `refreshFresh` tidak menunggu promise basi.** Setelah batas tunggu, refresh yang menggantung dilepas
+  (`refreshing = null`) sehingga refresh berikutnya benar-benar baru; `finally` refresh lama tidak menghapus refresh
+  yang lebih baru. Tes: `TestUIRefreshFreshReleasesStaleRefresh`.
+- **G4 Parameter `t` disamarkan (keamanan).** Nama parameter dan nilainya di-percent-decode seperti parser app dev
+  sebelum dicocokkan: `%74=<token>` dan `t=<token ber-escape>` kini dikenali sebagai token Gate (dihitung, dicek,
+  ditukar, dan dibuang dari `rest`/redirect), sehingga tak bisa lolos ke app dev dengan cookie sah. Escape rusak
+  dibaca apa adanya (tak mungkin berbentuk token). Tes: `TestEncodedTokenParamsCannotSmuggleToApp`,
+  `TestSplitTokenDecodesNameAndValue`, plus e2e (h). Tidak dicakup: pemisah `;` dalam query (Go menolaknya;
+  parser lama mungkin memperlakukannya sebagai pemisah) dan encoding ganda; token Gate sekali pakai atau 24 jam
+  tetap hanya bocor ke app dev yang sengaja didekode ganda oleh pemakainya sendiri.
+- **G5 e2e lebih ketat.** `Path=/` harus persis (`; Path=/;` atau akhir baris, bukan `/sub`); pakai ulang sesi harus
+  tanpa header `Set-Cookie` sama sekali; kasus baru `%74=<token>`, nilai ber-escape, dan token terpakai dengan
+  cookie sah (semua dibersihkan 302, tidak diteruskan).
+
 ### Keamanan (poin yang wajib dipenuhi)
 
 - Token dihapus dari URL lewat redirect; `Referrer-Policy: no-referrer` pada respons penukaran;

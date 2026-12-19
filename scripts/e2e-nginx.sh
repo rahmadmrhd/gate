@@ -288,7 +288,7 @@ kill "$UPL" 2>/dev/null || true; wait "$UPL" 2>/dev/null || true
 # (e) atribut cookie akses (syarat awalan __Host-: Secure, Path=/, tanpa Domain).
 SC=$(tr -d '\r' < "$T/ex.h" | grep -i '^set-cookie: __Host-gate_s=') || { cat "$T/ex.h" >&2; fail "Set-Cookie __Host-gate_s tidak ada"; }
 case "$SC" in *"; Secure"*) ;; *) fail "Set-Cookie tanpa Secure: $SC";; esac
-case "$SC" in *"; Path=/"*) ;; *) fail "Set-Cookie tanpa Path=/: $SC";; esac
+case "$SC" in *"; Path=/;"*|*"; Path=/") ;; *) fail "Set-Cookie harus Path=/ persis (bukan /sub): $SC";; esac
 case "$SC" in *[Dd]omain=*) fail "Set-Cookie tidak boleh memuat Domain: $SC";; esac
 
 # (f) pakai ulang sesi (link bagikan): dengan cookie sah milik link yang sama tidak ada sesi baru.
@@ -303,10 +303,26 @@ SA=$(setcookie "$T/s1.h"); [ -n "$SA" ] || fail "link bagikan tanpa cookie akses
 curl -s -D "$T/s2.h" -o /dev/null -H "Host: $DEVH" -H "Cookie: $SA" "$U/?t=$STOK"
 grep -q '^HTTP/[0-9.]* 302' "$T/s2.h" || { cat "$T/s2.h" >&2; fail "pakai ulang sesi harus 302"; }
 tr -d '\r' < "$T/s2.h" | grep -qi '^location: /$' || fail "pakai ulang: Location harus / tanpa t="
-[ -z "$(setcookie "$T/s2.h")" ] || fail "pakai ulang sesi tidak boleh menerbitkan cookie baru"
+! grep -qi '^set-cookie:' "$T/s2.h" || { cat "$T/s2.h" >&2; fail "pakai ulang sesi tidak boleh memuat header Set-Cookie apa pun"; }
 [ "$(code -H "Host: $DEVH" -H "Cookie: $SA" "$U/")" = 200 ] || fail "cookie sesi pertama harus tetap sah setelah dipakai ulang"
 curl -s -D "$T/s3.h" -o /dev/null -H "Host: $DEVH" "$U/?t=$STOK"
 SB=$(setcookie "$T/s3.h"); [ -n "$SB" ] && [ "$SB" != "$SA" ] || fail "tanpa cookie harus terbit sesi baru yang berbeda"
+
+# (h) token Gate yang disamarkan (nama `%74` atau nilai ber-escape) diperlakukan sama seperti `t=`: ditukar/dibuang,
+# tidak pernah diteruskan ke app dev, juga dengan cookie sah (app dev mendecode query sendiri).
+ENC="$(printf '%s' "${STOK%?}")%$(printf '%02X' "'${STOK: -1}")"
+for Q in "%74=$STOK" "t=$ENC" "%74=$ENC" "x=1&%74=$STOK"; do
+  for CK in "" "$SA"; do
+    if [ -n "$CK" ]; then curl -s -D "$T/h.h" -o /dev/null -H "Host: $DEVH" -H "Cookie: $CK" "$U/?$Q"
+    else curl -s -D "$T/h.h" -o /dev/null -H "Host: $DEVH" "$U/?$Q"; fi
+    grep -q '^HTTP/[0-9.]* 302' "$T/h.h" || { cat "$T/h.h" >&2; fail "token tersamar ($Q, cookie '${CK:+ada}') harus ditukar (302), bukan diteruskan"; }
+    LOC=$(tr -d '\r' < "$T/h.h" | sed -n 's/^[Ll]ocation: //p')
+    case "$LOC" in "/"|"/?x=1") ;; *) fail "Location masih memuat parameter t tersamar ($Q): $LOC";; esac
+  done
+done
+# Token yang sudah terpakai (owner) tetap dikenal: dengan cookie sah dibersihkan (302), tidak diteruskan ke app.
+curl -s -D "$T/h.h" -o /dev/null -H "Host: $DEVH" -H "Cookie: $SA" "$U/?%74=$TOKEN"
+grep -q '^HTTP/[0-9.]* 302' "$T/h.h" || { cat "$T/h.h" >&2; fail "%74=<token terpakai> dengan cookie sah harus dibersihkan (302)"; }
 
 # (g) lebih dari 4 parameter t berbentuk token -> 401 polos lewat nginx (fail-closed); 4 -> alur normal.
 F1=$(printf 'A%.0s' $(seq 1 43)); F2=$(printf 'B%.0s' $(seq 1 43)); F3=$(printf 'C%.0s' $(seq 1 43))

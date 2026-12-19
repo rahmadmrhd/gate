@@ -82,11 +82,12 @@ s = open("deploy/nginx.conf.example").read()
 s = s.replace("domainmu\\.com", dom.replace(".", "\\.")).replace("domainmu.com", dom)
 s = s.replace("127.0.0.1:8787", "127.0.0.1:" + gate_port)
 s = s.replace("listen 80;", "listen 127.0.0.1:" + http_port + ";", 1)
-s = re.sub(r"\s*listen 443 ssl;\n\s*http2 on;", f"\n    listen 127.0.0.1:{port};", s)
+# http2 tetap menyala (h2c "prior knowledge" tanpa TLS) supaya GET HTTP/2 tanpa Content-Length bisa diuji.
+s = re.sub(r"\s*listen 443 ssl;\n\s*http2 on;", f"\n    listen 127.0.0.1:{port};\n    http2 on;", s)
 s = re.sub(r"\s*ssl_certificate(_key)?\s+[^;]+;", "", s)
 # Blok catch-all (default_server) ikut dipindah ke port uji; handshake TLS tak bisa diuji, jadi tinggal return 444.
 s = s.replace("listen 80 default_server;", "listen 127.0.0.1:" + http_port + " default_server;", 1)
-s = s.replace("listen 443 ssl default_server;", "listen 127.0.0.1:" + port + " default_server;", 1)
+s = s.replace("listen 443 ssl default_server;", "listen 127.0.0.1:" + port + " default_server;\n    http2 on;", 1)
 s = s.replace("ssl_reject_handshake on;", "", 1)
 s = re.sub(r"/var/log/nginx/", t + "/", s)
 # Snippet realip diarahkan ke salinan di folder temp (nginx -t ikut memeriksa isinya).
@@ -187,6 +188,9 @@ chk "map: spasi sebelum =" "$(mapcookie "a=1; gate_s =X; b=2")" "[a=1; b=2]"
 chk "map: spasi sebelum =, awal" "$(mapcookie "gate_s =X; a=1")" "[a=1]"
 chk "map: spasi sebelum =, akhir" "$(mapcookie "a=1; gate_s  =X")" "[a=1]"
 chk "map: spasi sebelum =, hanya gate_s" "$(mapcookie "gate_s =X")" "[]"
+chk "map: tab di depan, hanya gate_s" "$(mapcookie "$(printf '\tgate_s=X')")" "[]"
+chk "map: tab di depan, awal" "$(mapcookie "$(printf '\tgate_s=X; a=1')")" "[a=1]"
+chk "map: tab sebelum =" "$(mapcookie "$(printf 'a=1; gate_s\t=X; b=2')")" "[a=1; b=2]"
 chk "map: nama mirip" "$(mapcookie "mygate_s=1; gate_s_x=2; a=3")" "[mygate_s=1; gate_s_x=2; a=3]"
 chk "map: nama mirip 2" "$(mapcookie "my_gate_s=1; xgate_s=2; gate_s=X; a=3")" "[my_gate_s=1; xgate_s=2; a=3]"
 chk "map: nama mirip + gate_s awal" "$(mapcookie "gate_s=X; xgate_s=2")" "[xgate_s=2]"
@@ -243,6 +247,18 @@ for mode in cl chunked; do
   done
   kill "$UPL" 2>/dev/null || true; wait "$UPL" 2>/dev/null || true
 done
+# GET HTTP/2 TANPA Content-Length tetapi dengan body (stream dari stdin): tidak terlihat oleh $devgate_has_body,
+# jadi jaring terakhir `client_max_body_size 1` di @exchange yang menolak (413 atau 401), tanpa file sementara.
+(sleep 0.3; head -c 2097152 /dev/zero | curl -s -o "$T/h2out" -w '%{http_code}' --http2-prior-knowledge --limit-rate 400k \
+  -X GET -T - -H "Host: $DEVH" "$U/upload" > "$T/h2code" 2>/dev/null) &
+UPL=$!
+for i in $(seq 1 8); do
+  sleep 0.25
+  [ -z "$(tmp_body_fds)" ] || { kill "$UPL" 2>/dev/null; fail "GET HTTP/2 tanpa Content-Length tanpa akses menulis body ke file sementara nginx"; }
+done
+kill "$UPL" 2>/dev/null || true; wait "$UPL" 2>/dev/null || true
+H2C=$(code --http2-prior-knowledge -H "Host: $DEVH" "$U/")
+[ "$H2C" = 401 ] || fail "GET HTTP/2 biasa tanpa akses harus 401 (h2c aktif?), dapat $H2C"
 # Penukaran token GET biasa (tanpa body) tetap 302; upload sah dengan cookie tetap lolos (dicek di (e) dan kontrol positif).
 curl -s -D "$T/ex2.h" -o /dev/null -H "Host: $DEVH" "$U/?t=TOKENTIDAKDIKENAL"
 tr -d '\r' < "$T/ex2.h" | grep -q '^HTTP/[0-9.]* 401' || fail "token tak dikenal tanpa body harus 401 polos"

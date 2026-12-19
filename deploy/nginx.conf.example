@@ -38,8 +38,9 @@ map "$http_content_length$http_transfer_encoding" $devgate_has_body {
 #
 # PENTING: nama `gate_s` di bawah harus sama dengan `access_cookie` di
 # /etc/devgate/config.json. Bila nilainya diubah, ganti `gate_s` di tiga baris regex ini.
-# Spasi antara nama dan `=` (`gate_s =x`) ikut dikenali lewat `\s*=`: sebagian server (Go, dll.)
-# membuang spasi itu saat membaca nama cookie, jadi map harus ikut membuangnya.
+# Spasi/tab antara nama dan `=` (`gate_s =x`) dan di depan nama (`Cookie:<TAB>gate_s=x`) ikut dikenali
+# lewat `\s*`: sebagian server (Go, dll.) membuang spasi/tab itu saat membaca nama cookie, jadi map
+# harus ikut membuangnya.
 # Kasus: hanya gate_s -> kosong (header Cookie tidak dikirim); di awal; di tengah atau
 # di akhir. Pemisah `; ` antar cookie lain dipertahankan. Nama mirip (`mygate_s`,
 # `gate_s_x`) tidak ikut terhapus. Batasan: hanya kemunculan PERTAMA yang dibuang, dan
@@ -49,8 +50,8 @@ map "$http_content_length$http_transfer_encoding" $devgate_has_body {
 # ke app dev dan kemunculan kedua tidak bisa bocor.
 map $http_cookie $devgate_upstream_cookie {
     default                                          $http_cookie;
-    "~^gate_s\s*=[^;]*$"                             "";
-    "~^gate_s\s*=[^;]*;\s*(.*)$"                     "$1";
+    "~^\s*gate_s\s*=[^;]*$"                          "";
+    "~^\s*gate_s\s*=[^;]*;\s*(.*)$"                  "$1";
     "~^(.*?);\s*gate_s\s*=[^;]*((?:;.*)?)$"          "$1$2";
 }
 

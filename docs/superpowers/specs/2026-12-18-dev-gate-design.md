@@ -316,7 +316,8 @@ Tugasnya:
    di `store.Open`.
 3. **Nama cookie dengan spasi.** `gate_s =nilai` dibaca `net/http` sebagai `gate_s`, tetapi lolos penghitung
    duplikat dan map nginx. Go kini men-`TrimSpace` nama setelah memisah di `=`; map nginx memakai pola
-   `gate_s\s*=` (tiga baris). Diuji di unit test dan `scripts/e2e-nginx.sh` (kasus map).
+   `\s*gate_s\s*=` (tiga baris; awalan `\s*` ditambah di putaran 4, butir 4). Diuji di unit test dan
+   `scripts/e2e-nginx.sh` (kasus map).
 4. **Pemeriksaan token dibatasi.** Paling banyak 4 parameter `t` berbentuk token (`maxTokenChecks`) yang
    diperiksa ke DB per request; selebihnya diabaikan (dianggap parameter app dev, bukan token Gate), supaya
    satu URL berisi ratusan `t=` tidak memicu ratusan query. Semua `t` tetap dibuang dari URL redirect.
@@ -330,6 +331,32 @@ Tugasnya:
    (ujung baca lama dilepas), sehingga tidak bocor. Proses yang lepas grup (`setsid`) dan masih memegang
    stdout kini bertahan selama project belum di-Stop/Start ulang; `Stop` tetap membuatnya mati kena SIGPIPE
    pada tulisan berikutnya (disengaja: project memang dihentikan).
+
+#### Putaran perbaikan 4 (2026-12-19; temuan review putaran 3 yang sudah diverifikasi dua reviewer; dikerjakan implementer, bukan keputusan baru pemilik)
+
+1. **Port kedua tidak lagi terlewat.** Pencatatan port listen kini berjalan atas SEMUA listener sah milik
+   grup SEBELUM pemilihan state; sebelumnya `case ownPort` (app listen di port tetap) melewati pencatatan,
+   sehingga port kedua (mis. tetap 3000 + 4000) tidak tercatat. State tetap `running` di port tetap.
+2. **Port yang masih listen tidak tergeser dari riwayat.** Pencatatan sekali per proses membuat "seen" port
+   lama tak pernah diperbarui, sehingga port yang masih hidup bisa terbuang saat ada lebih dari 8 port.
+   `noteListen` kini mencatat ulang tiap `listenRefresh` (5 menit) selama port itu masih listen (bukan tiap
+   poll). **Tidak dikerjakan:** melindungi port yang masih punya link aktif dari pembuangan; `links.project`
+   menyimpan path penuh, bukan nama folder, sehingga pencocokan ke riwayat per-nama-folder tidak murah.
+3. **Tombol Stop pada `exited`.** UI mengaktifkan Stop juga untuk status `exited`. Server idempoten
+   (`Stop` pada project tanpa grup hidup hanya melepas pipa log dan menghapus entri; tes). Stop membunuh
+   ANGGOTA GRUP proses; proses yang lepas grup (`setsid`) bukan anggota: ia mati hanya bila MASIH MENULIS
+   ke stdout, karena pipa dilepas dan tulisan berikutnya kena SIGPIPE. `docs/e2e-checklist.md` dikoreksi.
+4. **FD pipa log tidak tertahan.** Goroutine penguras menutup ujung baca saat EOF (semua penulis selesai),
+   tidak menunggu Stop; FD tidak naik per project exited (tes). Proses lepas yang masih menulis tidak
+   terpengaruh karena EOF baru terjadi setelah semua penulis menutup pipa.
+5. **Map cookie nginx.** Pola kini `^\s*gate_s\s*=` (dan padanannya di pola tengah/akhir lewat `;\s*`),
+   sehingga `Cookie:<TAB>gate_s=S; a=1` tidak lolos ke app dev. E2E menambah kasus tab di depan dan tab
+   sebelum `=`. **GET HTTP/2 tanpa Content-Length** kini diuji murah di e2e lewat h2c (`http2 on` di port uji,
+   `curl --http2-prior-knowledge -T -`): tidak ada file sementara (jaring `client_max_body_size 1`); batasan
+   butir 1 putaran 3 tetap berlaku untuk kode status (413, bukan 401 polos).
+6. **Sinkron komentar/dokumen** yang menyebut satu "port listen terakhir" atau "tutup pipa" (runner, web,
+   UI, checklist, spek) menjadi "beberapa port listen sah terakhir" dan "pipa ditutup saat EOF atau saat
+   Stop/Start ulang".
 
 **Sengaja tidak dikerjakan (menunggu pemilik):** filter cabut-akses supaya "Cabut semua akses" tidak memutus
 project lain yang kebetulan memakai port yang sama (port listen tidak unik antar project).

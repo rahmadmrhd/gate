@@ -285,6 +285,41 @@ done
 kill "$UPL" 2>/dev/null || true; wait "$UPL" 2>/dev/null || true
 [ -n "$seen" ] || fail "kontrol positif: POST dengan cookie sah tidak terlihat membuat file sementara (deteksi tidak valid)"
 
+# (e) atribut cookie akses (syarat awalan __Host-: Secure, Path=/, tanpa Domain).
+SC=$(tr -d '\r' < "$T/ex.h" | grep -i '^set-cookie: __Host-gate_s=') || { cat "$T/ex.h" >&2; fail "Set-Cookie __Host-gate_s tidak ada"; }
+case "$SC" in *"; Secure"*) ;; *) fail "Set-Cookie tanpa Secure: $SC";; esac
+case "$SC" in *"; Path=/"*) ;; *) fail "Set-Cookie tanpa Path=/: $SC";; esac
+case "$SC" in *[Dd]omain=*) fail "Set-Cookie tidak boleh memuat Domain: $SC";; esac
+
+# (f) pakai ulang sesi (link bagikan): dengan cookie sah milik link yang sama tidak ada sesi baru.
+SHARE=$(curl -s -H "Host: $GATEH" -H "Cookie: $OWNER" -H 'Content-Type: application/json' \
+  -d "{\"port\":$DEV_PORT,\"label\":\"e2e\"}" "$U/api/links")
+STOK=$(printf '%s' "$SHARE" | python3 -c 'import json,sys,urllib.parse as u; print(u.parse_qs(u.urlparse(json.load(sys.stdin)["url"]).query)["t"][0])') \
+  || fail "api/links tidak memberi url: $SHARE"
+setcookie() { tr -d '\r' < "$1" | sed -n 's/^[Ss]et-[Cc]ookie: \(__Host-gate_s=[^;]*\).*/\1/p'; }
+curl -s -D "$T/s1.h" -o /dev/null -H "Host: $DEVH" "$U/?t=$STOK"
+grep -q '^HTTP/[0-9.]* 302' "$T/s1.h" || fail "penukaran link bagikan harus 302"
+SA=$(setcookie "$T/s1.h"); [ -n "$SA" ] || fail "link bagikan tanpa cookie akses"
+curl -s -D "$T/s2.h" -o /dev/null -H "Host: $DEVH" -H "Cookie: $SA" "$U/?t=$STOK"
+grep -q '^HTTP/[0-9.]* 302' "$T/s2.h" || { cat "$T/s2.h" >&2; fail "pakai ulang sesi harus 302"; }
+tr -d '\r' < "$T/s2.h" | grep -qi '^location: /$' || fail "pakai ulang: Location harus / tanpa t="
+[ -z "$(setcookie "$T/s2.h")" ] || fail "pakai ulang sesi tidak boleh menerbitkan cookie baru"
+[ "$(code -H "Host: $DEVH" -H "Cookie: $SA" "$U/")" = 200 ] || fail "cookie sesi pertama harus tetap sah setelah dipakai ulang"
+curl -s -D "$T/s3.h" -o /dev/null -H "Host: $DEVH" "$U/?t=$STOK"
+SB=$(setcookie "$T/s3.h"); [ -n "$SB" ] && [ "$SB" != "$SA" ] || fail "tanpa cookie harus terbit sesi baru yang berbeda"
+
+# (g) lebih dari 4 parameter t berbentuk token -> 401 polos lewat nginx (fail-closed); 4 -> alur normal.
+F1=$(printf 'A%.0s' $(seq 1 43)); F2=$(printf 'B%.0s' $(seq 1 43)); F3=$(printf 'C%.0s' $(seq 1 43))
+F4=$(printf 'D%.0s' $(seq 1 43)); F5=$(printf 'E%.0s' $(seq 1 43))
+Q5="t=$F1&t=$F2&t=$F3&t=$F4&t=$F5&t=$STOK"
+[ "$(code -H "Host: $DEVH" "$U/?$Q5")" = 401 ] || fail "5 token palsu + 1 asli tanpa cookie harus 401"
+[ "$(code -H "Host: $DEVH" -H "Cookie: $SA" "$U/?$Q5")" = 401 ] || fail "5 token palsu + 1 asli dengan cookie sah harus 401"
+[ "$(code -H "Host: $DEVH" -H "Cookie: $SA" "$U/?t=$F1&t=$F2&t=$F3&t=$F4&t=$F5")" = 401 ] || fail "5 token palsu dengan cookie sah harus 401"
+curl -s -D "$T/s4.h" -o /dev/null -H "Host: $DEVH" "$U/?t=$F1&t=$F2&t=$F3&t=$STOK"
+grep -q '^HTTP/[0-9.]* 302' "$T/s4.h" || { cat "$T/s4.h" >&2; fail "4 parameter t (satu asli) harus ditukar normal (302)"; }
+[ -n "$(setcookie "$T/s4.h")" ] || fail "4 parameter t: cookie akses harus terbit"
+tr -d '\r' < "$T/s4.h" | grep -qi '^location: /$' || fail "4 parameter t: semua t harus dibuang dari Location"
+
 curl -s -o /dev/null -H "Host: $GATEH" -H "Cookie: $OWNER" -H 'Content-Type: application/json' \
   -d '{}' "$U/api/ports/$DEV_PORT/revoke-all"
 [ "$(code -H "Host: $DEVH" -H "Cookie: $ACCESS" "$U/")" = 401 ] || fail "setelah cabut harus 401"

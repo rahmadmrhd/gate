@@ -561,6 +561,18 @@ project) dan websocket yang masih hidup setelah link dicabut.
 5. **Dokumen kecil.** Komentar `portFor`: `ErrPortInUse` hanya untuk port SAH yang sedang dipakai. Checklist:
    contoh nama mirip `x__Host-gate_s` dan `__Host-gate_s_x`. Rencana menyebut `ExchangeWithSession`.
 
+### Putaran perbaikan 11 (2026-12-19, temuan sisa review putaran 9)
+
+Hanya uji; kode Go tidak berubah. `scripts/e2e-nginx.sh` kini memeriksa lewat nginx sungguhan:
+1. **Atribut cookie akses:** `Set-Cookie` penukaran memuat `__Host-gate_s`, `Secure`, `Path=/` dan tidak
+   memuat `Domain` (syarat awalan `__Host-`).
+2. **Fail-closed `t`:** 5 token palsu + 1 asli -> 401 (tanpa cookie dan dengan cookie sah); 5 token palsu
+   dengan cookie sah -> 401; 4 parameter `t` (satu asli) -> penukaran normal, semua `t` dibuang dari `Location`.
+3. **Pakai ulang sesi:** penukaran link bagikan kedua kali dengan cookie sah milik link yang sama -> 302 bersih
+   tanpa `Set-Cookie`, cookie pertama tetap sah; tanpa cookie -> terbit cookie baru yang berbeda.
+Ketiganya diuji dengan mutasi (batas `t` diubah, reuse dimatikan, `Secure` dimatikan): e2e gagal pada
+pemeriksaan yang bersangkutan.
+
 ### Keamanan (poin yang wajib dipenuhi)
 
 - Token dihapus dari URL lewat redirect; `Referrer-Policy: no-referrer` pada respons penukaran;

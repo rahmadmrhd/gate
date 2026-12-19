@@ -70,6 +70,38 @@ func TestEligibleOneEntryPerPort(t *testing.T) {
 	}
 }
 
+// Putaran 18, S2: dua soket 127.0.0.1 di satu port; yang pertama tanpa project, yang kedua berproject -> pilih yang
+// berproject (Eligible dan Lookup), apa pun urutan keluaran `ss`.
+func TestEligibleAndLookupPreferSocketWithProject(t *testing.T) {
+	all := func(int) bool { return true }
+	for name, ls := range map[string][]Listener{
+		"kosong dulu": {{Port: 3060, Addr: "127.0.0.1", PID: 11}, {Port: 3060, Addr: "127.0.0.1", PID: 12, Project: "/x/nama"}},
+		"nama dulu":   {{Port: 3060, Addr: "127.0.0.1", PID: 12, Project: "/x/nama"}, {Port: 3060, Addr: "127.0.0.1", PID: 11}},
+		"tiga soket":  {{Port: 3060, Addr: "127.0.0.1", PID: 10}, {Port: 3061, Addr: "127.0.0.1", PID: 1}, {Port: 3060, Addr: "127.0.0.1", PID: 12, Project: "/x/nama"}, {Port: 3060, Addr: "127.0.0.1", PID: 13, Project: "/x/lain"}},
+	} {
+		got := Eligible(ls, all)
+		n := 0
+		for _, l := range got {
+			if l.Port == 3060 {
+				n++
+				if l.Project != "/x/nama" {
+					t.Errorf("%s: Eligible memilih %+v", name, l)
+				}
+			}
+		}
+		if n != 1 {
+			t.Errorf("%s: harus satu entri per port, dapat %d", name, n)
+		}
+		if p, ok := lookupIn(ls, 3060); !ok || p != "/x/nama" {
+			t.Errorf("%s: lookupIn = %q %v", name, p, ok)
+		}
+	}
+	// Semua soket tanpa project: tetap tidak ok; non-loopback diabaikan.
+	if _, ok := lookupIn([]Listener{{Port: 3060, Addr: "127.0.0.1"}, {Port: 3060, Addr: "0.0.0.0", Project: "/x/y"}}, 3060); ok {
+		t.Error("tanpa soket loopback berproject, Lookup harus gagal")
+	}
+}
+
 func TestDisplayName(t *testing.T) {
 	cases := map[string]string{
 		"/home/dev/projects/app": "app",

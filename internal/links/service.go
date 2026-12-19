@@ -6,7 +6,6 @@ package links
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"time"
 
 	"devgate/internal/store"
@@ -43,7 +42,7 @@ func New(st *store.Store, probe Probe, portAllowed func(int) bool, now func() ti
 }
 
 // create membuat link baru setelah memastikan port boleh dan sedang melayani project.
-func (s *Service) create(ctx context.Context, port int, label, kind string, tokenTTL time.Duration) (string, store.Link, error) {
+func (s *Service) create(ctx context.Context, port int, label, kind, projectName string, tokenTTL time.Duration) (string, store.Link, error) {
 	if !s.portAllowed(port) {
 		return "", store.Link{}, ErrUnavailable
 	}
@@ -57,7 +56,7 @@ func (s *Service) create(ctx context.Context, port int, label, kind string, toke
 	}
 	now := s.now()
 	l := store.Link{
-		Port: port, Project: project, Label: label, Kind: kind,
+		Port: port, Project: project, ProjectName: projectName, Label: label, Kind: kind,
 		CreatedAt: now, ExpiresAt: now.Add(linkTTL), TokenExpiresAt: now.Add(tokenTTL),
 	}
 	id, err := s.st.InsertLink(ctx, l, token.Hash(tok))
@@ -70,12 +69,23 @@ func (s *Service) create(ctx context.Context, port int, label, kind string, toke
 
 // CreateShare membuat link bagikan 24 jam; token-nya berlaku selama link.
 func (s *Service) CreateShare(ctx context.Context, port int, label string) (string, store.Link, error) {
-	return s.create(ctx, port, label, "share", linkTTL)
+	return s.CreateShareFor(ctx, port, label, "")
+}
+
+// CreateShareFor seperti CreateShare dan mencatat nama folder project runner (projectName, boleh kosong bila tak
+// diketahui) pada link, supaya pencabutan dari baris project tetap mengenalinya walau cwd proses di luar folder.
+func (s *Service) CreateShareFor(ctx context.Context, port int, label, projectName string) (string, store.Link, error) {
+	return s.create(ctx, port, label, "share", projectName, linkTTL)
 }
 
 // CreateOwner membuat link pemilik: token berlaku 60 detik dan sekali pakai.
 func (s *Service) CreateOwner(ctx context.Context, port int) (string, error) {
-	tok, _, err := s.create(ctx, port, "", "owner", ownerTokenTTL)
+	return s.CreateOwnerFor(ctx, port, "")
+}
+
+// CreateOwnerFor seperti CreateOwner dan mencatat nama folder project (lihat CreateShareFor).
+func (s *Service) CreateOwnerFor(ctx context.Context, port int, projectName string) (string, error) {
+	tok, _, err := s.create(ctx, port, "", "owner", projectName, ownerTokenTTL)
 	return tok, err
 }
 
@@ -147,28 +157,16 @@ func (s *Service) Revoke(ctx context.Context, id int64) error {
 	return s.st.Revoke(ctx, id, s.now())
 }
 
-// RevokeAll mencabut semua link (share dan owner) pada satu port.
-func (s *Service) RevokeAll(ctx context.Context, port int) error {
+// RevokeAll mencabut semua link (share dan owner) pada satu port dan mengembalikan jumlah yang dicabut.
+func (s *Service) RevokeAll(ctx context.Context, port int) (int64, error) {
 	return s.st.RevokeByPort(ctx, port, s.now())
 }
 
-// RevokeProject mencabut link pada satu port yang dibuat untuk project di folder dir (cwd persis atau di
-// bawahnya; juga jalur dir setelah symlink diselesaikan, karena cwd proses selalu jalur nyata). Link project lain
-// di port yang sama tidak tersentuh. Mengembalikan jumlah link yang dicabut (0 bila project tak punya link).
-func (s *Service) RevokeProject(ctx context.Context, port int, dir string) (int64, error) {
-	dirs := []string{dir}
-	if real, err := filepath.EvalSymlinks(dir); err == nil && real != dir {
-		dirs = append(dirs, real)
-	}
-	var total int64
-	for _, d := range dirs {
-		n, err := s.st.RevokeByPortAndProject(ctx, port, d, s.now())
-		if err != nil {
-			return total, err
-		}
-		total += n
-	}
-	return total, nil
+// RevokeProject mencabut link pada satu port yang milik project: dibuat untuk folder dir (cwd persis atau di
+// bawahnya) ATAU tercatat dengan nama project yang sama. dir sudah berupa jalur nyata (hasil projects.Resolve).
+// Link project lain di port yang sama tidak tersentuh. Mengembalikan jumlah link yang dicabut (0 bila tak ada).
+func (s *Service) RevokeProject(ctx context.Context, port int, dir, name string) (int64, error) {
+	return s.st.RevokeByPortAndProject(ctx, port, dir, name, s.now())
 }
 
 // ListShare mendaftar link bagikan yang masih aktif.

@@ -21,50 +21,34 @@ func block(t *testing.T, src, name string) string {
 	return src[i:j]
 }
 
-// Uji logika murni UI (blok pure-skipped di app.js) lewat node; dilewati bila node tidak ada.
-func TestUISkippedPortsLogic(t *testing.T) {
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node tidak ada")
-	}
-	b, err := uiFS.ReadFile("ui/app.js")
-	if err != nil {
-		t.Fatal(err)
-	}
-	src := string(b)
-	i, j := strings.Index(src, "// BEGIN pure-skipped"), strings.Index(src, "// END pure-skipped")
-	if i < 0 || j < i {
-		t.Fatal("blok pure-skipped tidak ditemukan di app.js")
-	}
-	js := src[i:j] + `
+// Uji logika murni UI (blok revoke-logic di app.js) lewat node; dilewati bila node tidak ada.
+func TestUIRevokeLogic(t *testing.T) {
+	js := block(t, appJS(t), "revoke-logic") + `
 const assert = require('assert');
-const sk = [{ port: 3010, by: 'lain' }, { port: 3011, by: '(tanpa nama)' }];
-assert.strictEqual(skippedText([]), '');
-assert.strictEqual(skippedText(null), '');
-assert.strictEqual(skippedText(sk), 'Port 3010 dilewati (sedang dipakai lain); Port 3011 dilewati (sedang dipakai (tanpa nama))');
-assert.strictEqual(revokeConfirmText([3002], []), 'Cabut semua akses ke port 3002?');
-assert.strictEqual(revokeConfirmText([3002, 3003], undefined), 'Cabut semua akses ke port 3002, 3003?');
-const c = revokeConfirmText([3002], [sk[0]]);
-assert.ok(c.startsWith('Cabut semua akses ke port 3002?\n'), c);
-assert.ok(c.includes('Port 3010 dilewati (sedang dipakai lain)'), c);
-assert.strictEqual(revokeConfirmText([], [sk[0]]).split('\n')[0], 'Tidak ada port yang bisa dicabut.');
-// revokePortsOf: ports server menang; cadangan [port] hanya tanpa port yang dilewati.
-assert.deepStrictEqual(revokePortsOf(3002, [3002, 3003], []), [3002, 3003]);
-assert.deepStrictEqual(revokePortsOf(3002, [], []), [3002]);
-assert.deepStrictEqual(revokePortsOf(3002, undefined, undefined), [3002]);
-assert.deepStrictEqual(revokePortsOf(3030, [], [{ port: 3030, by: 'lain' }]), []);
-assert.deepStrictEqual(revokePortsOf(0, [], []), []);
-// K4: tombol di baris project mengirim nama folder (hanya link project itu); baris manual mengirim {}.
+assert.strictEqual(revokeConfirmText([3002], undefined), 'Cabut semua akses ke port 3002?');
+assert.strictEqual(revokeConfirmText([3002, 3003]), 'Cabut semua akses ke port 3002, 3003?');
+assert.strictEqual(revokeConfirmText([5173], 'app-a'), 'Cabut semua akses ke port 5173 (hanya link project app-a)?');
+assert.strictEqual(revokeConfirmText([], 'app-a'), 'Tidak ada port yang bisa dicabut.');
+// revokePortsOf: ports server menang; cadangan [port] bila tak ada.
+assert.deepStrictEqual(revokePortsOf(3002, [3002, 3003]), [3002, 3003]);
+assert.deepStrictEqual(revokePortsOf(3002, []), [3002]);
+assert.deepStrictEqual(revokePortsOf(3002, undefined), [3002]);
+assert.deepStrictEqual(revokePortsOf(0, []), []);
+// Tombol di baris project mengirim nama folder; baris manual mengirim {}.
 assert.deepStrictEqual(revokeBody('app-a'), { project: 'app-a' });
 assert.deepStrictEqual(revokeBody(undefined), {});
 assert.deepStrictEqual(revokeBody(''), {});
-assert.strictEqual(revokeConfirmText([5173], [], 'app-a'), 'Cabut semua akses ke port 5173 (hanya link project app-a)?');
-assert.strictEqual(revokeConfirmText([5173], []), 'Cabut semua akses ke port 5173?');
+// revokeSummary (R1): 0 link dicabut -> pesan netral; jumlah tak diketahui -> "dicabut" seperti biasa.
+const ok = (n) => ({ ok: true, revoked: n });
+assert.strictEqual(revokeSummary([5173], [ok(0)]), 'Tidak ada akses aktif untuk dicabut.');
+assert.strictEqual(revokeSummary([5173, 5174], [ok(0), ok(0)]), 'Tidak ada akses aktif untuk dicabut.');
+assert.strictEqual(revokeSummary([5173, 5174], [ok(0), ok(2)]), 'Akses ke port 5173, 5174 dicabut.');
+assert.strictEqual(revokeSummary([5173], [ok(1)]), 'Akses ke port 5173 dicabut.');
+assert.strictEqual(revokeSummary([5173], [{ ok: true }]), 'Akses ke port 5173 dicabut.', 'tanpa angka dari server');
+assert.strictEqual(revokeSummary([3000, 4000], [ok(1), { ok: false, message: 'mati' }]), 'Gagal mencabut port 4000 (mati); berhasil: 3000.');
+assert.strictEqual(revokeSummary([3000], [{ ok: false }]), 'Gagal mencabut port 3000 (galat).');
 `
-	cmd := exec.Command(node, "-e", guardJS(js))
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("logika UI gagal: %v\n%s", err, out)
-	}
+	runNode(t, js)
 }
 
 // Putaran 12, O3: batas waktu saat membaca body bukan "tanpa body"; hanya body kosong yang ditelan.
@@ -450,9 +434,9 @@ const assert = require('assert');
 func TestUIRevokeAllSendsProjectOnlyFromProjectRows(t *testing.T) {
 	src := appJS(t)
 	for _, want := range []string{
-		"revokeAll(revokePorts, skipped, project)",
+		"revokeAll(revokePorts, project)",
 		"revokeBody(project)",
-		"f.skippedPorts, f.name)",
+		"f.ports, f.name)",
 	} {
 		if !strings.Contains(src, want) {
 			t.Errorf("app.js harus memuat %q", want)
@@ -460,7 +444,7 @@ func TestUIRevokeAllSendsProjectOnlyFromProjectRows(t *testing.T) {
 	}
 	i := strings.Index(src, "function externalRow")
 	j := strings.Index(src[i:], "\n}\n")
-	if strings.Contains(src[i:i+j], "f.name, f.skippedPorts)") || strings.Count(src[i:i+j], "actionsFor(f.name, f.port, true, f.ports, f.skippedPorts)") != 1 {
+	if strings.Contains(src[i:i+j], "f.ports, f.name)") || strings.Count(src[i:i+j], "actionsFor(f.name, f.port, true, f.ports)") != 1 {
 		t.Error("baris manual tidak boleh mengirim project")
 	}
 }
@@ -475,7 +459,7 @@ func TestUISessionExpiryDropsPendingUi(t *testing.T) {
 			t.Fatalf("%s harus memakai actionError(e)", name)
 		}
 	}
-	js := block(t, src, "msg-logic") + block(t, src, "session-logic") + `
+	js := block(t, src, "msg-logic") + block(t, src, "share-logic") + block(t, src, "session-logic") + `
 const assert = require('assert');
 const els = { msg: { textContent: '' }, 'share-dialog': { open: true, close() { this.open = false; } }, 'custom-dialog': { open: true, close() { this.open = false; } } };
 const $ = (id) => els[id];
@@ -496,12 +480,106 @@ assert.strictEqual(abandoned, 1);
 let closes = 0; els['share-dialog'] = { open: false, close() { closes++; } };
 dropPendingUi(); assert.strictEqual(closes, 0);
 
+// S4: dropPendingUi menaikkan shareSeq SINKRON (tanpa menunggu event close dialog).
+{ const before = shareSeq; dropPendingUi(); assert.ok(shareSeq > before, 'shareClosed() harus dipanggil sinkron'); }
+// S5a: customErrorMsg: 401 = sesi habis (layar login, tanpa pesan); 403 (password salah) dan lainnya = pesan.
+login = 0;
+const e401c = new Error('tidak login'); e401c.status = 401;
+assert.strictEqual(customErrorMsg(e401c), null); assert.strictEqual(login, 1);
+const e403 = new Error('password salah'); e403.status = 403;
+assert.strictEqual(customErrorMsg(e403), 'password salah'); assert.strictEqual(login, 1);
+assert.strictEqual(customErrorMsg(new Error('gagal')), 'gagal');
+
 // actionError: 401 -> showLogin, selain itu pesan.
 login = 0;
 const e401 = new Error('tidak login'); e401.status = 401;
 actionError(e401); assert.strictEqual(login, 1);
 setMsg(''); actionError(new Error('gagal'));
 assert.strictEqual(els.msg.textContent, 'gagal'); assert.strictEqual(login, 1);
+`
+	runNode(t, js)
+}
+
+// Putaran 18, S5a: customSubmit memakai customErrorMsg (401 = sesi habis -> showLogin; 403 = password salah -> pesan).
+func TestUICustomSubmitTreatsOnly401AsSessionExpiry(t *testing.T) {
+	src := appJS(t)
+	i := strings.Index(src, "async function customSubmit")
+	if i < 0 || !strings.Contains(src[i:min(len(src), i+900)], "customErrorMsg(e)") {
+		t.Fatal("customSubmit harus memakai customErrorMsg(e)")
+	}
+}
+
+// Putaran 18, R3: aksi yang menyelesaikan SESUDAH showLogin (sesi berganti) tidak menulis pesan ke layar login dan
+// tidak me-refresh: pesan pertama revokeAll, late() dialog Bagikan, dan folderAction. Juga: tanpa logout, alur normal
+// tetap menulis pesan (pesan pertama tidak bergantung pada actionSeq).
+func TestUIActionsFinishingAfterLoginScreenWriteNothing(t *testing.T) {
+	src := appJS(t)
+	// Jalur nyata memakai helper-nya.
+	for fn, want := range map[string]string{
+		"async function revokeAll":    "reportRevoke(alive, seq,",
+		"async function folderAction": "finishFolderAction(alive, err,",
+		"late: () =>":                 "lateShare(alive, seq,",
+	} {
+		i := strings.Index(src, fn)
+		if i < 0 || !strings.Contains(src[i:min(len(src), i+1500)], want) {
+			t.Fatalf("%s harus memanggil %s", fn, want)
+		}
+		if !strings.Contains(src[max(0, i-1200):min(len(src), i+1500)], "guardEpoch()") {
+			t.Fatalf("%s harus menangkap guardEpoch()", fn)
+		}
+	}
+	js := block(t, src, "msg-logic") + block(t, src, "share-logic") + block(t, src, "session-logic") + `
+const assert = require('assert');
+const els = { msg: { textContent: '' }, app: { hidden: false }, 'share-dialog': { open: false }, 'custom-dialog': { open: false } };
+const $ = (id) => els[id];
+function abandonRefreshes() {}
+function showLogin() { dropPendingUi(); }
+let refreshes = 0; const refresh = async () => { refreshes++; };
+const gate = () => { let go; const p = new Promise((r) => { go = r; }); return { p, go }; };
+(async () => {
+  // 1) revokeAll: respons tiba SESUDAH showLogin -> tak ada pesan dan tak ada refresh.
+  let g = gate(); let alive = guardEpoch(); let seq = startAction();
+  const r1 = g.p.then(() => reportRevoke(alive, seq, 'Akses ke port 3000 dicabut.', refresh));
+  showLogin(); g.go(); await r1;
+  assert.strictEqual(els.msg.textContent, ''); assert.strictEqual(refreshes, 0);
+
+  // 2) Logout terjadi SESUDAH pesan pertama tampil tetapi selama refresh: tulis ulang dibatalkan.
+  g = gate(); alive = guardEpoch(); seq = startAction();
+  const r2 = reportRevoke(alive, seq, 'Akses ke port 3000 dicabut.', () => g.p);
+  assert.strictEqual(els.msg.textContent, 'Akses ke port 3000 dicabut.', 'pesan pertama tampil segera');
+  showLogin(); assert.strictEqual(els.msg.textContent, ''); g.go(); await r2;
+  assert.strictEqual(els.msg.textContent, '', 'tulis ulang sesudah logout dilarang');
+
+  // 3) Alur normal: pesan pertama ditulis walau actionSeq berubah oleh aksi lain tidak mempengaruhi pesan pertama.
+  alive = guardEpoch(); seq = startAction(); refreshes = 0;
+  startAction();                                       // aksi lain dimulai (actionSeq naik) sebelum hasil tiba
+  await reportRevoke(alive, seq, 'pesan', async () => { refreshes++; });
+  assert.strictEqual(els.msg.textContent, 'pesan', 'pesan pertama tidak memakai actionSeq');
+  assert.strictEqual(refreshes, 1);
+  setMsg(''); seq = startAction(); alive = guardEpoch();
+  await reportRevoke(alive, seq, 'baru', async () => { startAction(); setMsg('aksi lain'); });
+  assert.strictEqual(els.msg.textContent, 'aksi lain', 'tulis ulang dibatalkan oleh aksi yang lebih baru (actionSeq)');
+
+  // 4) late() dialog Bagikan sesudah showLogin: diam. Tanpa logout: pesan + refresh.
+  refreshes = 0; setMsg(''); alive = guardEpoch(); seq = startAction(); showLogin();
+  lateShare(alive, seq, refresh); assert.strictEqual(els.msg.textContent, ''); assert.strictEqual(refreshes, 0);
+  alive = guardEpoch(); seq = startAction(); lateShare(alive, seq, refresh);
+  assert.ok(els.msg.textContent.startsWith('Link dibuat')); assert.strictEqual(refreshes, 1);
+  // Aksi lain sudah dimulai sejak klik: pesan lama tidak boleh menimpa, tetapi refresh tetap jalan (link baru muncul).
+  setMsg(''); alive = guardEpoch(); seq = startAction(); startAction(); refreshes = 0;
+  lateShare(alive, seq, refresh); assert.strictEqual(els.msg.textContent, ''); assert.strictEqual(refreshes, 1);
+  // UI tidak di layar utama (app tersembunyi): tanpa pesan.
+  setMsg(''); alive = guardEpoch(); seq = startAction(); els.app.hidden = true; refreshes = 0;
+  lateShare(alive, seq, refresh); assert.strictEqual(els.msg.textContent, ''); els.app.hidden = false;
+
+  // 5) folderAction: selesai sesudah showLogin -> tak ada pesan galat/refresh; normal -> galat ditampilkan + refresh.
+  refreshes = 0; setMsg(''); alive = guardEpoch(); showLogin();
+  finishFolderAction(alive, new Error('gagal jalan'), refresh);
+  assert.strictEqual(els.msg.textContent, ''); assert.strictEqual(refreshes, 0);
+  alive = guardEpoch(); finishFolderAction(alive, new Error('gagal jalan'), refresh);
+  assert.strictEqual(els.msg.textContent, 'gagal jalan'); assert.strictEqual(refreshes, 1);
+  finishFolderAction(alive, null, refresh); assert.strictEqual(refreshes, 2);
+})().catch((e) => { console.error(e); process.exit(1); });
 `
 	runNode(t, js)
 }

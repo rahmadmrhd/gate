@@ -60,24 +60,16 @@ type commandJSON struct {
 }
 
 type folderJSON struct {
-	Name  string       `json:"name"`
-	State runner.State `json:"state"`
-	Port  int          `json:"port"`
-	Ports []int        `json:"ports"` // port yang dicabut "Cabut semua akses" (stopped/exited: port tetap + riwayat port listen sah, TANPA port yang kini dipakai proses lain)
-	// SkippedPorts: port tetap/riwayat project stopped/exited yang dilewati karena kini listen oleh proses di
-	// luar project ini (keputusan pemilik 2026-12-19); UI menyebutnya supaya jelas apa yang tidak dicabut.
-	SkippedPorts []skippedJSON `json:"skippedPorts"`
-	PID          int           `json:"pid"`
-	Note         string        `json:"note"`
-	ExitErr      string        `json:"exitErr"`
-	CommandID    string        `json:"commandId"` // perintah yang sedang/terakhir jalan; kosong bila stopped
-	Commands     []commandJSON `json:"commands"`
-	External     bool          `json:"external"`
-}
-
-type skippedJSON struct {
-	Port int    `json:"port"`
-	By   string `json:"by"` // nama folder proses yang kini memakai port itu
+	Name      string        `json:"name"`
+	State     runner.State  `json:"state"`
+	Port      int           `json:"port"`
+	Ports     []int         `json:"ports"` // port yang dicabut "Cabut semua akses" (stopped/exited: port tetap + riwayat port listen sah)
+	PID       int           `json:"pid"`
+	Note      string        `json:"note"`
+	ExitErr   string        `json:"exitErr"`
+	CommandID string        `json:"commandId"` // perintah yang sedang/terakhir jalan; kosong bila stopped
+	Commands  []commandJSON `json:"commands"`
+	External  bool          `json:"external"`
 }
 
 type externalJSON struct {
@@ -126,26 +118,11 @@ func (g *gate) commands(ctx context.Context, p projects.Project) ([]commandJSON,
 func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
 	ctx := r.Context()
 	out := []any{}
-	// Satu scan listener dipakai tiga kali: status project (StatusAllWith), melewati port riwayat project mati yang
-	// kini dipakai proses lain, dan baris manual (setelah loop). Scan gagal -> tak ada yang dilewati (perilaku lama).
-	// Snapshot ini membuat respons konsisten, tetapi data bisa sudah lewat beberapa detik saat pemilik menekan tombol.
+	// Satu scan listener dipakai dua kali: status project (StatusAllWith) dan baris manual (setelah loop), supaya
+	// respons konsisten. Data bisa sudah lewat beberapa detik saat pemilik menekan tombol.
 	ls, scanErr := g.scan(ctx)
 	if scanErr != nil {
 		slog.Warn("scan listener", "err", scanErr)
-	}
-	// Port "dipakai proses lain" hanya bila listener-nya lolos syarat baris manual (127.0.0.1 dan port diizinkan),
-	// sehingga port yang dilewati SELALU punya baris sendiri untuk dicabut; listener ::1/0.0.0.0 tidak membuat port
-	// dilewati (keputusan pemilik 2026-12-19, putaran 17 K3). Bila beberapa soket di satu port, nama yang terbaca
-	// menang atas "(tanpa nama)" (Q5).
-	inUse := map[int]string{}
-	for _, l := range ls {
-		if l.Addr != "127.0.0.1" || !g.cfg.PortAllowed(l.Port) {
-			continue
-		}
-		name := discover.DisplayName(l.Project)
-		if cur, seen := inUse[l.Port]; !seen || (l.Project != "" && cur == discover.DisplayName("")) {
-			inUse[l.Port] = name
-		}
 	}
 	owned := map[int]bool{} // port milik folder yang sedang running/blocked (Status.Port saja; port kedua tampil sebagai baris manual)
 	if g.cfg.ProjectsRoot != "" {
@@ -169,29 +146,21 @@ func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
 			if (st.State == runner.StateRunning || st.State == runner.StateBlocked) && st.Port > 0 {
 				owned[st.Port] = true
 			}
-			port, ports, skipped := st.Port, []int{}, []skippedJSON{}
+			port, ports := st.Port, []int{}
 			if st.Port > 0 {
 				ports = append(ports, st.Port)
 			}
 			if st.State == runner.StateStopped || st.State == runner.StateExited {
 				// Port tetap DAN beberapa port listen sah terakhir tersimpan walau project mati (app boleh mengabaikan
-				// env PORT, dan link dibuat untuk port listen itu), supaya "Cabut semua akses" tetap tepat. Project
-				// mati tidak punya listener, jadi port yang kini listen dipakai proses LAIN (project lain atau
-				// manual): dilewati agar pencabutan tidak memutus akses ke sana; pemilik bisa mencabutnya lewat
-				// barisnya sendiri.
+				// env PORT, dan link dibuat untuk port listen itu), supaya "Cabut semua akses" tetap tepat. Pencabutan
+				// dari baris project per port DAN project (hanya link miliknya), jadi port riwayat yang kini dipakai
+				// project lain tidak dilewati: link project lain di port itu tidak tersentuh.
 				if saved := g.runner.PortsOf(ctx, p.Name); len(saved) > 0 {
-					port, ports = saved[0], []int{}
-					for _, sp := range saved {
-						if by, used := inUse[sp]; used {
-							skipped = append(skipped, skippedJSON{Port: sp, By: by})
-						} else {
-							ports = append(ports, sp)
-						}
-					}
+					port, ports = saved[0], saved
 				}
 			}
 			out = append(out, folderJSON{
-				Name: p.Name, State: st.State, Port: port, Ports: ports, SkippedPorts: skipped, PID: st.PID,
+				Name: p.Name, State: st.State, Port: port, Ports: ports, PID: st.PID,
 				Note: st.Note, ExitErr: st.ExitErr, CommandID: st.CommandID, Commands: cmds,
 			})
 		}

@@ -156,7 +156,7 @@ func TestRevokeByPortRevokesShareAndOwner(t *testing.T) {
 	s.InsertSession(ctx, a, "sa", t0.Add(time.Hour))
 	s.InsertSession(ctx, b, "sb", t0.Add(time.Hour))
 	s.InsertSession(ctx, c, "sc", t0.Add(time.Hour))
-	if err := s.RevokeByPort(ctx, 3000, t0.Add(time.Minute)); err != nil {
+	if _, err := s.RevokeByPort(ctx, 3000, t0.Add(time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	now := t0.Add(2 * time.Minute)
@@ -543,10 +543,10 @@ func TestRevokeByPortAndProject(t *testing.T) {
 	}
 	a := mk(5173, "/p/app_1%")
 	sub := mk(5173, "/p/app_1%/web")
-	other := mk(5173, "/p/appX1Y")                                      // `_`/`%` bukan wildcard
-	mirip := mk(5173, "/p/app_1%x")                                     // awalan sama, bukan subfolder
-	port2 := mk(6000, "/p/app_1%")                                      // port lain
-	got, err := st.RevokeByPortAndProject(ctx, 5173, "/p/app_1%/", now) // garis miring penutup dibuang
+	other := mk(5173, "/p/appX1Y")                                          // `_`/`%` bukan wildcard
+	mirip := mk(5173, "/p/app_1%x")                                         // awalan sama, bukan subfolder
+	port2 := mk(6000, "/p/app_1%")                                          // port lain
+	got, err := st.RevokeByPortAndProject(ctx, 5173, "/p/app_1%/", "", now) // garis miring penutup dibuang
 	if err != nil || got != 2 {
 		t.Fatalf("dicabut %d err=%v", got, err)
 	}
@@ -558,10 +558,91 @@ func TestRevokeByPortAndProject(t *testing.T) {
 	if left[a] || left[sub] || !left[other] || !left[mirip] || !left[port2] {
 		t.Fatalf("sisa: %v", left)
 	}
-	if got, err := st.RevokeByPortAndProject(ctx, 5173, "", now); err != nil || got != 0 {
+	if got, err := st.RevokeByPortAndProject(ctx, 5173, "", "", now); err != nil || got != 0 {
 		t.Fatalf("dir kosong tidak boleh mencocokkan apa pun: %d %v", got, err)
 	}
-	if got, _ := st.RevokeByPortAndProject(ctx, 5173, "/", now); got != 0 {
+	if got, _ := st.RevokeByPortAndProject(ctx, 5173, "/", "", now); got != 0 {
 		t.Fatalf("root '/' dipangkas jadi kosong: %d", got)
+	}
+}
+
+// Putaran 18, R1: kolom project_name. Cocok lewat nama walau cwd di luar folder; nama kosong tak pernah cocok.
+func TestRevokeByPortAndProjectName(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	now := time.Now()
+	n := 0
+	mk := func(port int, project, name string) int64 {
+		n++
+		id, err := st.InsertLink(ctx, Link{Port: port, Project: project, ProjectName: name, Kind: "share",
+			CreatedAt: now, ExpiresAt: now.Add(time.Hour), TokenExpiresAt: now.Add(time.Hour)}, "n"+string(rune('a'+n)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	inDir := mk(5173, "/p/a", "a")
+	outsideNamed := mk(5173, "/srv/x", "a")
+	outsideNoName := mk(5173, "/srv/y", "")
+	otherProject := mk(5173, "/p/b", "b")
+	otherPort := mk(6000, "/srv/x", "a")
+	got, err := st.RevokeByPortAndProject(ctx, 5173, "/p/a", "a", now)
+	if err != nil || got != 2 {
+		t.Fatalf("dicabut %d err=%v", got, err)
+	}
+	ls, _ := st.ListActiveShare(ctx, now)
+	left := map[int64]bool{}
+	for _, l := range ls {
+		left[l.ID] = true
+	}
+	if left[inDir] || left[outsideNamed] || !left[outsideNoName] || !left[otherProject] || !left[otherPort] {
+		t.Fatalf("sisa: %v", left)
+	}
+	// Hanya nama (dir kosong) tetap mencabut yang bernama sama; nama kosong + dir kosong tidak mencabut apa pun.
+	if got, _ := st.RevokeByPortAndProject(ctx, 5173, "", "b", now); got != 1 {
+		t.Fatalf("hanya nama: %d", got)
+	}
+	if got, _ := st.RevokeByPortAndProject(ctx, 5173, "", "", now); got != 0 {
+		t.Fatalf("kosong: %d", got)
+	}
+}
+
+// Migrasi: database lama tanpa kolom project_name tetap terbuka; link lama bernama kosong dan tetap dicabut lewat cwd.
+func TestOpenMigratesLinksWithoutProjectName(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lama.db")
+	raw, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = raw.Exec(`CREATE TABLE links (
+		id INTEGER PRIMARY KEY AUTOINCREMENT, port INTEGER NOT NULL, project TEXT NOT NULL,
+		label TEXT NOT NULL DEFAULT '', token_hash TEXT NOT NULL UNIQUE,
+		kind TEXT NOT NULL CHECK (kind IN ('share','owner')), created_at INTEGER NOT NULL,
+		expires_at INTEGER NOT NULL, token_expires_at INTEGER NOT NULL, token_used_at INTEGER, revoked_at INTEGER);
+	INSERT INTO links (port, project, label, token_hash, kind, created_at, expires_at, token_expires_at)
+		VALUES (5173, '/p/a', 'lama', 'h-lama', 'share', ?, ?, ?)`, time.Now().Unix(), time.Now().Add(time.Hour).Unix(), time.Now().Add(time.Hour).Unix())
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw.Close()
+	for i := 0; i < 2; i++ { // dibuka dua kali: migrasi idempoten
+		st, err := Open(path)
+		if err != nil {
+			t.Fatalf("buka #%d: %v", i, err)
+		}
+		ls, err := st.ListActiveShare(context.Background(), time.Now())
+		if err != nil || len(ls) != 1 || ls[0].ProjectName != "" || ls[0].Project != "/p/a" {
+			t.Fatalf("link lama: %+v %v", ls, err)
+		}
+		if i == 1 {
+			if n, err := st.RevokeByPortAndProject(context.Background(), 5173, "/p/a", "a", time.Now()); err != nil || n != 1 {
+				t.Fatalf("cabut link lama lewat cwd: %d %v", n, err)
+			}
+		}
+		st.Close()
 	}
 }

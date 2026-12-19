@@ -937,92 +937,52 @@ func TestSecondPortOfRunningProjectShownAsOpenableRow(t *testing.T) {
 	}
 }
 
-// Putaran 12, K1: "Cabut semua akses" pada project stopped/exited MELEWATI port tetap/riwayat yang kini dipakai
-// proses lain; port yang dilewati dilaporkan di skippedPorts (dengan nama folder pemakainya).
-func TestStoppedProjectSkipsPortsInUseByOthers(t *testing.T) {
+// Putaran 18, R2 (menggantikan K1/K3): baris project stopped/exited mengirim SEMUA port tetap + riwayat di `ports`,
+// termasuk port yang kini dipakai proses lain (pencabutan per port DAN project tak memutus project lain), dan tidak
+// ada lagi `skippedPorts`.
+func TestStoppedProjectPortsIncludeHistoryEvenIfInUse(t *testing.T) {
 	e := newGate(t)
 	c := e.login(t)
-	for _, n := range []string{"mati", "habis", "semua", "jalan", "baru", "tengah"} {
+	for _, n := range []string{"mati", "habis", "jalan", "baru"} {
 		e.mkProject(t, n)
 	}
 	e.run.ports["mati"], e.run.listen["mati"] = 3002, 3010 // 3010 dipakai project lain
 	e.run.status["habis"] = runner.Status{Project: "habis", State: runner.StateExited}
-	e.run.ports["habis"], e.run.listen["habis"] = 3020, 3021   // 3020 listen di 0.0.0.0: bukan baris manual, TIDAK dilewati (K3)
-	e.run.ports["tengah"], e.run.listen["tengah"] = 3060, 3061 // 3060: dua soket, yang pertama tanpa nama (Q5); 3061 hanya ::1
-	e.run.ports["semua"], e.run.listen["semua"] = 3030, 3031   // keduanya dipakai
+	e.run.ports["habis"], e.run.listen["habis"] = 3020, 3021
 	e.run.status["jalan"] = runner.Status{Project: "jalan", State: runner.StateRunning, Port: 3040}
 	e.scan = []discover.Listener{
 		{Port: 3010, Addr: "127.0.0.1", PID: 7, Project: "/x/lain"},
-		{Port: 3020, Addr: "0.0.0.0", PID: 8},    // cwd tak terbaca; bukan loopback IPv4
-		{Port: 3060, Addr: "127.0.0.1", PID: 11}, // cwd tak terbaca
-		{Port: 3060, Addr: "127.0.0.1", PID: 12, Project: "/x/nama"},
-		{Port: 3061, Addr: "::1", PID: 13, Project: "/x/lain"},
-		{Port: 3030, Addr: "127.0.0.1", PID: 9, Project: "/x/lain"},
-		{Port: 3031, Addr: "127.0.0.1", PID: 9, Project: "/x/lain"},
+		{Port: 3020, Addr: "0.0.0.0", PID: 8},
+		{Port: 3021, Addr: "127.0.0.1", PID: 9, Project: "/x/lain"},
 		{Port: 3040, Addr: "127.0.0.1", PID: 10, Project: "/x/jalan"},
 	}
 	w := e.json("GET", "/api/folders", "", c)
+	if strings.Contains(w.Body.String(), "skipped") {
+		t.Fatalf("skippedPorts sudah dihapus: %s", w.Body)
+	}
 	var got []struct {
-		Name    string `json:"name"`
-		Port    int    `json:"port"`
-		Ports   []int  `json:"ports"`
-		Skipped []struct {
-			Port int    `json:"port"`
-			By   string `json:"by"`
-		} `json:"skippedPorts"`
-		External bool `json:"external"`
+		Name     string `json:"name"`
+		Port     int    `json:"port"`
+		Ports    []int  `json:"ports"`
+		External bool   `json:"external"`
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	by := map[string]int{}
-	for i, f := range got {
-		if !f.External {
-			by[f.Name] = i
+	want := map[string][]int{"mati": {3002, 3010}, "habis": {3020, 3021}, "jalan": {3040}, "baru": {}}
+	for _, f := range got {
+		if f.External {
+			continue
 		}
-	}
-	chk := func(name string, port int, ports []int, skipped map[int]string) {
-		t.Helper()
-		f := got[by[name]]
-		if f.Port != port || len(f.Ports) != len(ports) || len(f.Skipped) != len(skipped) {
-			t.Fatalf("%s: port=%d ports=%v skipped=%v (%s)", name, f.Port, f.Ports, f.Skipped, w.Body)
+		ps := want[f.Name]
+		if len(f.Ports) != len(ps) {
+			t.Fatalf("%s: ports=%v, mau %v (%s)", f.Name, f.Ports, ps, w.Body)
 		}
-		for i, p := range ports {
-			if f.Ports[i] != p {
-				t.Fatalf("%s: ports=%v, mau %v", name, f.Ports, ports)
+		for i := range ps {
+			if f.Ports[i] != ps[i] {
+				t.Fatalf("%s: ports=%v, mau %v", f.Name, f.Ports, ps)
 			}
 		}
-		for _, s := range f.Skipped {
-			if skipped[s.Port] != s.By {
-				t.Fatalf("%s: skipped=%v, mau %v", name, f.Skipped, skipped)
-			}
-		}
-	}
-	chk("mati", 3002, []int{3002}, map[int]string{3010: "lain"})
-	chk("habis", 3020, []int{3020, 3021}, map[int]string{})
-	chk("tengah", 3060, []int{3061}, map[int]string{3060: "nama"})
-	chk("semua", 3030, []int{}, map[int]string{3030: "lain", 3031: "lain"})
-	chk("jalan", 3040, []int{3040}, map[int]string{})
-	chk("baru", 0, []int{}, map[int]string{})
-	if !strings.Contains(w.Body.String(), `"skippedPorts":[]`) {
-		t.Fatalf("skippedPorts harus [] (bukan null): %s", w.Body)
-	}
-	// Port yang dilewati tetap bisa dicabut lewat baris manualnya sendiri.
-	if !strings.Contains(w.Body.String(), `"external":true`) {
-		t.Fatalf("listener lain harus tampil sebagai baris manual: %s", w.Body)
-	}
-}
-
-// Scan gagal: tak ada yang dilewati (perilaku lama, tidak ada data untuk memutuskan).
-func TestStoppedProjectSkipsNothingWhenScanFails(t *testing.T) {
-	e := newGate(t)
-	c := e.login(t)
-	e.mkProject(t, "mati")
-	e.run.ports["mati"], e.run.listen["mati"] = 3002, 3010
-	e.h = Gate(e.cfg, e.auth, e.svc, func(context.Context) ([]discover.Listener, error) { return nil, errScan }, e.run, e.st)
-	w := e.json("GET", "/api/folders", "", c)
-	if !strings.Contains(w.Body.String(), `"ports":[3002,3010]`) || !strings.Contains(w.Body.String(), `"skippedPorts":[]`) {
-		t.Fatalf("scan gagal harus mempertahankan semua port: %s", w.Body)
 	}
 }
 
@@ -1049,7 +1009,7 @@ func TestFoldersUsesSingleListenerSnapshot(t *testing.T) {
 	if len(e.run.allLs) != 2 || e.run.allLs[0].Port != 3002 || e.run.allErr != nil {
 		t.Fatalf("snapshot yang sama harus diteruskan ke runner: %+v %v", e.run.allLs, e.run.allErr)
 	}
-	if !strings.Contains(w.Body.String(), `"by":"lain"`) || !strings.Contains(w.Body.String(), `"port":3050`) {
-		t.Fatalf("skipped dan baris manual harus dari snapshot yang sama: %s", w.Body)
+	if !strings.Contains(w.Body.String(), `"ports":[3002]`) || !strings.Contains(w.Body.String(), `"port":3050`) {
+		t.Fatalf("status dan baris manual harus dari snapshot yang sama: %s", w.Body)
 	}
 }

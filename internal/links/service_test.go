@@ -3,8 +3,6 @@ package links
 import (
 	"context"
 	"errors"
-	"os"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -214,7 +212,7 @@ func TestRevokeStopsAccess(t *testing.T) {
 	s1, _, _ := svc.Exchange(ctx, 3000, t1)
 	s2, _, _ := svc.Exchange(ctx, 3000, t2)
 	s3, _, _ := svc.Exchange(ctx, 4000, t3)
-	if err := svc.RevokeAll(ctx, 3000); err != nil {
+	if _, err := svc.RevokeAll(ctx, 3000); err != nil {
 		t.Fatal(err)
 	}
 	for _, s := range []string{s1, s2} {
@@ -413,7 +411,7 @@ func TestExchangeReusesSessionOfSameLink(t *testing.T) {
 		t.Fatalf("token ngawur: %v", err)
 	}
 	// Link dicabut: pakai ulang tidak meloloskan.
-	if err := svc.RevokeAll(ctx, 3000); err != nil {
+	if _, err := svc.RevokeAll(ctx, 3000); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, err := svc.ExchangeWithSession(ctx, 3000, tok, sid); !errors.Is(err, ErrDenied) {
@@ -421,28 +419,66 @@ func TestExchangeReusesSessionOfSameLink(t *testing.T) {
 	}
 }
 
-// Putaran 17, K4: RevokeProject mencocokkan jalur folder dan jalur nyatanya (symlink); project lain di port yang
-// sama tidak tersentuh.
-func TestRevokeProjectMatchesRealPathAndLeavesOthers(t *testing.T) {
+// Putaran 18, R1: RevokeProject mencocokkan cwd (folder atau subfolder) ATAU nama project yang tercatat di link;
+// link project lain di port yang sama dan link lama tanpa nama dengan cwd di luar folder tidak tersentuh.
+func TestRevokeProjectMatchesCwdOrRecordedName(t *testing.T) {
 	svc, env := newSvc(t)
-	real := t.TempDir()
-	link := filepath.Join(t.TempDir(), "via-symlink")
-	if err := os.Symlink(real, link); err != nil {
-		t.Skip("symlink tidak didukung")
+	mk := func(cwd, name, label string) {
+		t.Helper()
+		env.set(3000, cwd)
+		if _, _, err := svc.CreateShareFor(ctx, 3000, label, name); err != nil {
+			t.Fatal(err)
+		}
 	}
-	env.set(3000, real) // cwd proses = jalur nyata
-	_, lA, err := svc.CreateShare(ctx, 3000, "A")
-	if err != nil {
-		t.Fatal(err)
-	}
-	env.set(3000, "/home/dev/app-b")
-	_, lB, _ := svc.CreateShare(ctx, 3000, "B")
-	n, err := svc.RevokeProject(ctx, 3000, link) // dir project dilihat lewat symlink
-	if err != nil || n != 1 {
+	mk("/home/dev/projects/a", "a", "cwd-a")
+	mk("/home/dev/projects/a/web", "a", "sub-a")
+	mk("/srv/luar/a-build", "a", "luar-bernama-a") // cwd di luar folder project, nama tercatat
+	mk("/srv/luar/a-lama", "", "luar-tanpa-nama")  // link lama/manual: cwd di luar folder, tanpa nama
+	mk("/home/dev/projects/b", "b", "b")
+	mk("/srv/luar/b-build", "b", "luar-bernama-b")
+	n, err := svc.RevokeProject(ctx, 3000, "/home/dev/projects/a", "a")
+	if err != nil || n != 3 {
 		t.Fatalf("n=%d err=%v", n, err)
 	}
 	ls, _ := svc.ListShare(ctx)
-	if len(ls) != 1 || ls[0].ID != lB.ID || ls[0].ID == lA.ID {
-		t.Fatalf("hanya B yang tersisa: %+v", ls)
+	left := map[string]bool{}
+	for _, l := range ls {
+		left[l.Label] = true
+	}
+	if len(left) != 3 || !left["luar-tanpa-nama"] || !left["b"] || !left["luar-bernama-b"] {
+		t.Fatalf("sisa: %v", left)
+	}
+	// Tanpa dir dan tanpa nama: tidak mencabut apa pun.
+	if n, err := svc.RevokeProject(ctx, 3000, "", ""); err != nil || n != 0 {
+		t.Fatalf("kosong: %d %v", n, err)
+	}
+	// RevokeAll per port mengembalikan jumlah.
+	if n, err := svc.RevokeAll(ctx, 3000); err != nil || n != 3 {
+		t.Fatalf("per port: %d %v", n, err)
+	}
+}
+
+// Link menyimpan nama project yang diberikan saat dibuat (share dan owner); CreateShare/CreateOwner lama = kosong.
+func TestLinkRecordsProjectName(t *testing.T) {
+	svc, _ := newSvc(t)
+	if _, l, err := svc.CreateShareFor(ctx, 3000, "x", "app-a"); err != nil || l.ProjectName != "app-a" {
+		t.Fatalf("share: %+v %v", l, err)
+	}
+	if _, l, err := svc.CreateShare(ctx, 3000, "y"); err != nil || l.ProjectName != "" {
+		t.Fatalf("share tanpa nama: %+v %v", l, err)
+	}
+	if _, err := svc.CreateOwnerFor(ctx, 4000, "app-b"); err != nil {
+		t.Fatal(err)
+	}
+	ls, err := svc.ListShare(ctx)
+	if err != nil || len(ls) != 2 {
+		t.Fatalf("%v %v", ls, err)
+	}
+	names := map[string]string{}
+	for _, l := range ls {
+		names[l.Label] = l.ProjectName
+	}
+	if names["x"] != "app-a" || names["y"] != "" {
+		t.Fatalf("nama dari store: %v", names)
 	}
 }

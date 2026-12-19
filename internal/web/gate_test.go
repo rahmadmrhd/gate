@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +18,7 @@ import (
 	"devgate/internal/discover"
 	"devgate/internal/links"
 	"devgate/internal/ownerauth"
+	"devgate/internal/runner"
 	"devgate/internal/store"
 )
 
@@ -584,5 +587,121 @@ func TestRevokeAllByProjectOnlyTouchesThatProjectsLinks(t *testing.T) {
 	// Tanpa project (baris manual / tombol port): per port, semua link.
 	if w := e.json("POST", "/api/ports/5173/revoke-all", `{}`, c); w.Code != 200 || len(active()) != 0 {
 		t.Fatalf("per port: %d %v", w.Code, active())
+	}
+}
+
+// Putaran 18, R1: link mencatat nama project; cwd di luar folder tetap tercabut lewat nama; link tanpa nama dan
+// project lain tidak tersentuh.
+func TestRevokeAllByProjectMatchesRecordedNameOutsideFolder(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	e.mkProject(t, "a")
+	e.mkProject(t, "b")
+	ctx := context.Background()
+	mk := func(cwd, name, label string) {
+		t.Helper()
+		e.mu.Lock()
+		e.probes[5173] = cwd
+		e.mu.Unlock()
+		if _, _, err := e.svc.CreateShareFor(ctx, 5173, label, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("/srv/luar/a", "a", "luar-a")
+	mk("/srv/luar/lama", "", "luar-lama")
+	mk("/srv/luar/b", "b", "luar-b")
+	w := e.json("POST", "/api/ports/5173/revoke-all", `{"project":"a"}`, c)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"revoked":1`) {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+	ls, _ := e.svc.ListShare(ctx)
+	left := map[string]bool{}
+	for _, l := range ls {
+		left[l.Label] = true
+	}
+	if left["luar-a"] || !left["luar-lama"] || !left["luar-b"] {
+		t.Fatalf("sisa: %v", left)
+	}
+}
+
+// Putaran 18, R5: field `project` tak ada = per port; ada tetapi null/""/bukan string = 400 (tidak jatuh ke per port).
+func TestRevokeAllProjectFieldValidation(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	e.mkProject(t, "a")
+	ctx := context.Background()
+	e.mu.Lock()
+	e.probes[5173] = "/home/dev/lain"
+	e.mu.Unlock()
+	if _, _, err := e.svc.CreateShare(ctx, 5173, "x"); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{`{"project":null}`, `{"project":""}`, `{"project":5}`, `{"project":["a"]}`, `{"project":{}}`} {
+		if w := e.json("POST", "/api/ports/5173/revoke-all", body, c); w.Code != 400 {
+			t.Errorf("%s: %d %s", body, w.Code, w.Body)
+		}
+	}
+	if ls, _ := e.svc.ListShare(ctx); len(ls) != 1 {
+		t.Fatalf("400 tidak boleh mencabut apa pun: %v", ls)
+	}
+	if w := e.json("POST", "/api/ports/5173/revoke-all", `{}`, c); w.Code != 200 || !strings.Contains(w.Body.String(), `"revoked":1`) {
+		t.Fatalf("tanpa field = per port: %d %s", w.Code, w.Body)
+	}
+}
+
+// Putaran 18, R6: symlink di dalam projects_root diselesaikan oleh projects.Resolve (Dir = jalur nyata), jadi baris
+// project lewat nama alias mencabut link yang dibuat untuk cwd nyatanya, tanpa EvalSymlinks di links.Service.
+func TestRevokeAllByProjectViaSymlinkInsideRoot(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	real := e.mkProject(t, "asli")
+	if err := os.Symlink(real, filepath.Join(e.root, "alias")); err != nil {
+		t.Skip("symlink tidak didukung")
+	}
+	realDir, err := filepath.EvalSymlinks(real)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	e.probes[5173] = realDir // cwd proses selalu jalur nyata
+	e.mu.Unlock()
+	if _, _, err := e.svc.CreateShare(context.Background(), 5173, "x"); err != nil {
+		t.Fatal(err)
+	}
+	w := e.json("POST", "/api/ports/5173/revoke-all", `{"project":"alias"}`, c)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"revoked":1`) {
+		t.Fatalf("%d %s", w.Code, w.Body)
+	}
+}
+
+// Putaran 18, R1: link yang dibuat lewat API mencatat nama project dari runner (running di port itu) atau dari cwd
+// listener di bawah folder project; tak diketahui -> kosong.
+func TestCreateLinkRecordsProjectName(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	dirApp := e.mkProject(t, "app")
+	e.mkProject(t, "jalan")
+	realApp, _ := filepath.EvalSymlinks(dirApp)
+	e.run.status["jalan"] = runner.Status{Project: "jalan", State: runner.StateRunning, Port: 3001}
+	e.scan = []discover.Listener{
+		{Port: 3000, Addr: "127.0.0.1", PID: 1, Project: realApp + "/web"},  // cwd di subfolder project app
+		{Port: 3001, Addr: "127.0.0.1", PID: 2, Project: "/srv/luar/jalan"}, // runner: running di 3001
+		{Port: 4000, Addr: "127.0.0.1", PID: 3, Project: "/srv/manual"},     // server manual di luar folder
+	}
+	e.mu.Lock()
+	e.probes[3000], e.probes[3001], e.probes[4000] = realApp+"/web", "/srv/luar/jalan", "/srv/manual"
+	e.mu.Unlock()
+	for _, port := range []int{3000, 3001, 4000} {
+		if w := e.json("POST", "/api/links", `{"port":`+itoa(int64(port))+`,"label":"p`+itoa(int64(port))+`"}`, c); w.Code != 200 {
+			t.Fatalf("%d: %d %s", port, w.Code, w.Body)
+		}
+	}
+	ls, _ := e.svc.ListShare(context.Background())
+	got := map[string]string{}
+	for _, l := range ls {
+		got[l.Label] = l.ProjectName
+	}
+	if got["p3000"] != "app" || got["p3001"] != "jalan" || got["p4000"] != "" {
+		t.Fatalf("nama project tercatat: %v", got)
 	}
 }

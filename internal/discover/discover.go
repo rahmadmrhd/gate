@@ -143,15 +143,23 @@ func Scan(ctx context.Context) ([]Listener, error) {
 }
 
 // Eligible: hanya yang bind 127.0.0.1 dan port-nya diizinkan; satu entri per port.
-// 0.0.0.0, ::1, dan * sengaja diblokir.
+// 0.0.0.0, ::1, dan * sengaja diblokir. Bila satu port punya beberapa soket (mis. proses induk dan anak berbagi
+// port) dan yang pertama tak terbaca project-nya (`Project == ""`), soket berikutnya yang berproject menggantikannya,
+// supaya Lookup/Buka/Bagikan tidak gagal hanya karena urutan keluaran `ss`.
 func Eligible(ls []Listener, allowed func(port int) bool) []Listener {
-	seen := map[int]bool{}
+	at := map[int]int{} // port -> indeks di out
 	var out []Listener
 	for _, l := range ls {
-		if l.Addr != "127.0.0.1" || !allowed(l.Port) || seen[l.Port] {
+		if l.Addr != "127.0.0.1" || !allowed(l.Port) {
 			continue
 		}
-		seen[l.Port] = true
+		if i, seen := at[l.Port]; seen {
+			if out[i].Project == "" && l.Project != "" {
+				out[i] = l
+			}
+			continue
+		}
+		at[l.Port] = len(out)
 		out = append(out, l)
 	}
 	return out
@@ -172,6 +180,11 @@ func Lookup(ctx context.Context, port int) (project string, ok bool) {
 	if err != nil {
 		return "", false
 	}
+	return lookupIn(ls, port)
+}
+
+// lookupIn: Lookup atas hasil pindai yang sudah ada (dipisah supaya bisa diuji tanpa `ss`).
+func lookupIn(ls []Listener, port int) (project string, ok bool) {
 	for _, l := range Eligible(ls, func(p int) bool { return p == port }) {
 		if l.Project != "" {
 			return l.Project, true

@@ -36,11 +36,50 @@ function clearPollMsg() { if (msgFromPoll) setMsg(''); }
 let actionSeq = 0;
 function startAction() { setMsg(''); return ++actionSeq; }
 
+// Nomor sesi UI: naik di dropPendingUi (logout/401). Aksi yang menunggu jaringan menangkap guardEpoch() di
+// awal dan, sesudah menunggu, tidak boleh menulis pesan atau me-refresh bila sesi sudah berganti (layar login).
+// Terpisah dari actionSeq (yang hanya menandai aksi pemilik terbaru dalam sesi yang sama).
+let uiEpoch = 0;
+function guardEpoch() { const e = uiEpoch; return () => e === uiEpoch; }
+
+// Akhir revokeAll: pesan hasil tampil segera, lalu ditulis ulang sesudah refresh (kecuali ada aksi lain yang lebih baru).
+async function reportRevoke(alive, seq, msg, refreshFn) {
+  if (!alive()) return;
+  setMsg(msg);
+  await refreshFn();
+  if (alive() && seq === actionSeq) setMsg(msg);
+}
+
+// Akhir aksi folder (Jalankan/Stop/Restart): err = galat aksi (atau null).
+function finishFolderAction(alive, err, refreshFn) {
+  if (!alive()) return;
+  if (err) setMsg(err.message);
+  refreshFn();
+}
+
+// Link bagikan selesai dibuat padahal dialognya sudah ditutup/berganti. Pesan hanya ditulis bila UI masih di layar
+// utama dan belum ada aksi lain yang lebih baru (seq = actionSeq saat tombol diklik); refresh tetap jalan agar
+// link baru muncul di daftar.
+function lateShare(alive, seq, refreshFn) {
+  if (!alive()) return;
+  if (seq === actionSeq && !$('app').hidden) setMsg('Link dibuat, tetapi dialog sudah ditutup; lihat daftar link aktif.');
+  refreshFn();
+}
+
+// Galat endpoint yang meminta password ulang (custom command): 401 = sesi habis (checkPassword membalas 403 untuk
+// password salah) -> layar login dan tak ada pesan; selain itu pesannya untuk #custom-msg.
+function customErrorMsg(e) {
+  if (e.status === 401) { showLogin(); return null; }
+  return e.message;
+}
+
 // Sesi habis (401) atau keluar: buang semua yang tertunda supaya tidak muncul di layar login: refresh yang jalan,
 // pesan aksi yang menunggu (actionSeq naik: revokeAll tidak menulis ulang pesannya), pesan yang sudah tampil
 // (#msg ada di luar #app, jadi terlihat di layar login), dan dialog modal yang masih terbuka di atasnya.
 function dropPendingUi() {
   abandonRefreshes();
+  uiEpoch++;
+  shareClosed(); // sinkron: jangan menunggu event `close` dialog yang asinkron (respons "Buat link" bisa tiba di antaranya)
   actionSeq++;
   setMsg('');
   for (const id of ['share-dialog', 'custom-dialog']) {
@@ -108,28 +147,33 @@ function showLogin() {
   $('login').hidden = false;
 }
 
-// BEGIN pure-skipped (diuji lewat node di internal/web/ui_logic_test.go; jangan memakai DOM di blok ini)
-// Port riwayat project berhenti yang dilewati karena kini dipakai proses lain (keputusan pemilik 2026-12-19).
-function skippedText(skipped) {
-  if (!skipped || skipped.length === 0) return '';
-  return skipped.map((s) => 'Port ' + s.port + ' dilewati (sedang dipakai ' + s.by + ')').join('; ');
-}
-// project (nama folder) diisi untuk tombol di baris project: hanya link yang dibuat untuk folder itu yang dicabut
-// (per port DAN project; keputusan pemilik 2026-12-19), bukan link project lain di port yang sama.
-function revokeConfirmText(ports, skipped, project) {
+// BEGIN revoke-logic (diuji lewat node di internal/web/ui_logic_test.go; jangan memakai DOM di blok ini)
+// project (nama folder) diisi untuk tombol di baris project: hanya link milik folder itu yang dicabut (per port DAN
+// project; keputusan pemilik 2026-12-19), bukan link project lain di port yang sama. Baris manual: per port.
+function revokeConfirmText(ports, project) {
   const scope = project ? ' (hanya link project ' + project + ')' : '';
-  const head = ports.length ? 'Cabut semua akses ke port ' + ports.join(', ') + scope + '?' : 'Tidak ada port yang bisa dicabut.';
-  const sk = skippedText(skipped);
-  return sk ? head + '\n' + sk + '. Cabut lewat barisnya sendiri bila perlu.' : head;
+  return ports.length ? 'Cabut semua akses ke port ' + ports.join(', ') + scope + '?' : 'Tidak ada port yang bisa dicabut.';
 }
 function revokeBody(project) { return project ? { project } : {}; }
-// Port yang dicabut: `ports` dari server. Cadangan [port] hanya bila server tak mengirim ports DAN tak ada port
-// yang dilewati (kalau semua dilewati, tidak ada yang boleh dicabut).
-function revokePortsOf(port, ports, skipped) {
+// Port yang dicabut: `ports` dari server (stopped/exited: port tetap + riwayat); cadangan [port] bila tak ada.
+function revokePortsOf(port, ports) {
   if (ports && ports.length) return ports;
-  return (!skipped || skipped.length === 0) && port > 0 ? [port] : [];
+  return port > 0 ? [port] : [];
 }
-// END pure-skipped
+// outcomes[i] = { ok: true, revoked: <jumlah dari server, bisa undefined> } atau { ok: false, message }.
+// Semua berhasil tetapi jumlah yang dicabut 0 -> pesan netral (jangan mengaku "dicabut" bila tak ada link aktif).
+function revokeSummary(ports, outcomes) {
+  const okPorts = ports.filter((_, i) => outcomes[i].ok);
+  const failed = ports.map((port, i) => ({ port, o: outcomes[i] })).filter((x) => !x.o.ok);
+  if (failed.length) {
+    return 'Gagal mencabut port ' + failed.map((x) => x.port + ' (' + (x.o.message || 'galat') + ')').join(', ') +
+      (okPorts.length ? '; berhasil: ' + okPorts.join(', ') : '') + '.';
+  }
+  const known = outcomes.every((o) => typeof o.revoked === 'number');
+  if (known && outcomes.reduce((n, o) => n + o.revoked, 0) === 0) return 'Tidak ada akses aktif untuk dicabut.';
+  return 'Akses ke port ' + okPorts.join(', ') + ' dicabut.';
+}
+// END revoke-logic
 
 // ---- daftar folder ----
 let folders = [];
@@ -234,19 +278,20 @@ function externalRow(f) {
   const info = el('div', undefined, 'grow');
   info.append(el('strong', f.name), document.createTextNode(' '), el('span', 'manual', 'tag'),
     el('small', ':' + f.port + (f.cmd ? ' · ' + f.cmd : '')));
-  li.append(info, actionsFor(f.name, f.port, true, f.ports, f.skippedPorts)); // baris manual: per port, tanpa project
+  li.append(info, actionsFor(f.name, f.port, true, f.ports)); // baris manual: per port, tanpa project
   return li;
 }
 
 // Buka/Bagikan hanya saat project melayani (enabled); "Cabut semua akses" mencabut semua port di `ports`
-// (saat stopped/exited: port tetap DAN beberapa port listen sah terakhir; tetap per-port, bukan per-folder).
-function actionsFor(name, port, enabled, ports, skipped, project) {
+// (saat stopped/exited: port tetap DAN beberapa port listen sah terakhir). Tombol di baris project mencabut per port
+// DAN project (hanya link milik folder itu); di baris manual per port.
+function actionsFor(name, port, enabled, ports, project) {
   const box = el('div', undefined, 'actions');
-  const revokePorts = revokePortsOf(port, ports, skipped);
+  const revokePorts = revokePortsOf(port, ports);
   box.append(
     button('Buka', () => openProject(port), undefined, !enabled),
     button('Bagikan', () => openShare(name, port), undefined, !enabled),
-    button('Cabut semua akses', () => revokeAll(revokePorts, skipped, project), 'danger', revokePorts.length === 0),
+    button('Cabut semua akses', () => revokeAll(revokePorts, project), 'danger', revokePorts.length === 0),
   );
   return box;
 }
@@ -296,22 +341,22 @@ function folderRow(f) {
     button('Perintah custom', () => openCustom(f.name)),
   );
   li.append(box);
-  const share = actionsFor(f.name, f.port, f.state === 'running', f.ports, f.skippedPorts, f.name);
+  const share = actionsFor(f.name, f.port, f.state === 'running', f.ports, f.name);
   li.append(share);
-  const sk = skippedText(f.skippedPorts);
-  if (sk) li.append(el('small', sk + '.', 'skipped'));
   return li;
 }
 
 async function folderAction(name, action, body) {
   startAction();
+  const alive = guardEpoch();
+  let err = null;
   try {
     await api('POST', '/api/folders/' + encodeURIComponent(name) + '/' + action, body, actionTimeoutMs(action));
   } catch (e) {
     if (e.status === 401) { showLogin(); return; }
-    setMsg(e.message);
+    err = e;
   }
-  refreshFresh();
+  finishFolderAction(alive, err, refreshFresh);
 }
 
 // ---- link aktif ----
@@ -350,24 +395,20 @@ async function revokeLink(id) {
   try { await api('DELETE', '/api/links/' + id); await refreshFresh(); } catch (e) { actionError(e); }
 }
 
-async function revokeAll(ports, skipped, project) {
-  if (!confirm(revokeConfirmText(ports, skipped, project))) return;
+async function revokeAll(ports, project) {
+  if (!confirm(revokeConfirmText(ports, project))) return;
+  const alive = guardEpoch();
   const seq = startAction();
   // Lanjutkan semua port walau ada yang gagal, lalu laporkan mana yang berhasil dan mana yang gagal.
   const res = await Promise.allSettled(ports.map((port) => api('POST', '/api/ports/' + port + '/revoke-all', revokeBody(project))));
-  const okPorts = ports.filter((_, i) => res[i].status === 'fulfilled');
-  const failed = ports.map((port, i) => ({ port, r: res[i] })).filter((x) => x.r.status === 'rejected');
-  if (failed.some((x) => x.r.reason && x.r.reason.status === 401)) { showLogin(); return; }
-  const skippedMsg = skippedText(skipped);
-  const msg = (failed.length
-    ? 'Gagal mencabut port ' + failed.map((x) => x.port + ' (' + ((x.r.reason && x.r.reason.message) || 'galat') + ')').join(', ') +
-      (okPorts.length ? '; berhasil: ' + okPorts.join(', ') : '') + '.'
-    : 'Akses ke port ' + okPorts.join(', ') + ' dicabut.') + (skippedMsg ? ' ' + skippedMsg + '.' : '');
-  setMsg(msg); // tampil segera (tidak menunggu refresh yang bisa menggantung)
-  // Refresh yang sedang jalan bisa menimpa pesan dengan galat poll atau memuat data sebelum pencabutan:
-  // tunggu yang berjalan, refresh baru, lalu tulis ulang pesannya (kecuali pemilik sudah memulai aksi lain).
-  await refreshFresh();
-  if (seq === actionSeq) setMsg(msg);
+  if (!alive()) return; // sesi sudah berganti selama menunggu (logout/401): jangan tulis apa pun ke layar login
+  if (res.some((r) => r.status === 'rejected' && r.reason && r.reason.status === 401)) { showLogin(); return; }
+  const outcomes = res.map((r) => (r.status === 'fulfilled'
+    ? { ok: true, revoked: r.value && r.value.revoked }
+    : { ok: false, message: (r.reason && r.reason.message) || 'galat' }));
+  // Refresh yang sedang jalan bisa menimpa pesan dengan galat poll atau memuat data sebelum pencabutan: reportRevoke
+  // menampilkan pesan segera, menunggu refresh baru, lalu menulis ulang (kecuali pemilik sudah memulai aksi lain).
+  await reportRevoke(alive, seq, revokeSummary(ports, outcomes), refreshFresh);
 }
 
 // ---- dialog bagikan ----
@@ -410,7 +451,8 @@ function openShare(name, port) {
 
 $('share-create').addEventListener('click', () => {
   if ($('share-create').disabled) return;
-  startAction();
+  const seq = startAction();
+  const alive = guardEpoch();
   const port = sharePort, label = $('share-label').value;
   return runShareCreate(() => api('POST', '/api/links', { port, label }), {
     busy: () => $('share-create').disabled,
@@ -421,7 +463,7 @@ $('share-create').addEventListener('click', () => {
       $('share-create').hidden = true;
       refreshFresh();
     },
-    late: () => { setMsg('Link dibuat, tetapi dialog sudah ditutup; lihat daftar link aktif.'); refreshFresh(); },
+    late: () => lateShare(alive, seq, refreshFresh),
     fail: (e) => { actionError(e); $('share-dialog').close(); },
   });
 });
@@ -525,7 +567,9 @@ async function customSubmit(method, path, body) {
     await refreshFresh();
     renderCustomList();
   } catch (e) {
-    $('custom-msg').textContent = e.message;
+    const m = customErrorMsg(e);
+    if (m === null) return;
+    $('custom-msg').textContent = m;
     $('custom-password').value = '';
   }
 }

@@ -26,9 +26,12 @@ const maxSessionsPerLink = 20
 
 // Link adalah satu tautan akses ke sebuah port dev. Kind: "share" atau "owner".
 type Link struct {
-	ID                                   int64
-	Port                                 int
-	Project, Label, Kind                 string
+	ID                   int64
+	Port                 int
+	Project, Label, Kind string
+	// ProjectName: nama folder project runner yang menjadi konteks link saat dibuat; kosong bila tak diketahui
+	// (link buatan manual, atau link lama sebelum kolom ini ada).
+	ProjectName                          string
 	CreatedAt, ExpiresAt, TokenExpiresAt time.Time
 	TokenUsedAt, RevokedAt               *time.Time
 }
@@ -41,6 +44,7 @@ CREATE TABLE IF NOT EXISTS links (
 	id               INTEGER PRIMARY KEY AUTOINCREMENT,
 	port             INTEGER NOT NULL,
 	project          TEXT    NOT NULL,
+	project_name     TEXT    NOT NULL DEFAULT '',
 	label            TEXT    NOT NULL DEFAULT '',
 	token_hash       TEXT    NOT NULL UNIQUE,
 	kind             TEXT    NOT NULL CHECK (kind IN ('share','owner')),
@@ -100,6 +104,10 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("store: siapkan database: %w", err)
 		}
 	}
+	if err := migrateLinkProjectName(db); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("store: migrasi nama project link: %w", err)
+	}
 	if err := migrateListenPorts(db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("store: migrasi port listen: %w", err)
@@ -130,6 +138,17 @@ func migrateListenPorts(db *sql.DB) error {
 	return tx.Commit()
 }
 
+// migrateLinkProjectName menambah kolom links.project_name pada database lama (skema lama tidak punya). Link lama
+// mendapat nama kosong. Idempoten.
+func migrateLinkProjectName(db *sql.DB) error {
+	var n int
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('links') WHERE name = 'project_name'`).Scan(&n); err != nil || n > 0 {
+		return err
+	}
+	_, err := db.Exec(`ALTER TABLE links ADD COLUMN project_name TEXT NOT NULL DEFAULT ''`)
+	return err
+}
+
 // Close menutup database.
 func (s *Store) Close() error { return s.db.Close() }
 
@@ -145,7 +164,7 @@ func fromNull(v sql.NullInt64) *time.Time {
 	return &t
 }
 
-const linkCols = `l.id, l.port, l.project, l.label, l.kind, l.created_at, l.expires_at,
+const linkCols = `l.id, l.port, l.project, l.project_name, l.label, l.kind, l.created_at, l.expires_at,
 	l.token_expires_at, l.token_used_at, l.revoked_at`
 
 type scanner interface{ Scan(dest ...any) error }
@@ -154,7 +173,7 @@ func scanLink(r scanner) (Link, error) {
 	var l Link
 	var created, expires, tokExp int64
 	var used, revoked sql.NullInt64
-	if err := r.Scan(&l.ID, &l.Port, &l.Project, &l.Label, &l.Kind,
+	if err := r.Scan(&l.ID, &l.Port, &l.Project, &l.ProjectName, &l.Label, &l.Kind,
 		&created, &expires, &tokExp, &used, &revoked); err != nil {
 		return Link{}, err
 	}
@@ -166,9 +185,9 @@ func scanLink(r scanner) (Link, error) {
 // InsertLink menyimpan link baru beserta hash tokennya dan mengembalikan ID-nya.
 func (s *Store) InsertLink(ctx context.Context, l Link, tokenHash string) (int64, error) {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO links (port, project, label, token_hash, kind, created_at, expires_at, token_expires_at)
-		 VALUES (?,?,?,?,?,?,?,?)`,
-		l.Port, l.Project, l.Label, tokenHash, l.Kind,
+		`INSERT INTO links (port, project, project_name, label, token_hash, kind, created_at, expires_at, token_expires_at)
+		 VALUES (?,?,?,?,?,?,?,?,?)`,
+		l.Port, l.Project, l.ProjectName, l.Label, tokenHash, l.Kind,
 		unix(l.CreatedAt), unix(l.ExpiresAt), unix(l.TokenExpiresAt))
 	if err != nil {
 		return 0, err
@@ -303,25 +322,37 @@ func (s *Store) Revoke(ctx context.Context, linkID int64, now time.Time) error {
 	return err
 }
 
-// RevokeByPort mencabut semua link (share dan owner) untuk satu port.
-func (s *Store) RevokeByPort(ctx context.Context, port int, now time.Time) error {
-	_, err := s.db.ExecContext(ctx,
+// RevokeByPort mencabut semua link (share dan owner) untuk satu port dan mengembalikan jumlah yang baru dicabut.
+func (s *Store) RevokeByPort(ctx context.Context, port int, now time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
 		`UPDATE links SET revoked_at = ? WHERE port = ? AND revoked_at IS NULL`, unix(now), port)
-	return err
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
-// RevokeByPortAndProject mencabut link (share dan owner) pada satu port yang kolom project-nya adalah dir atau
-// berada di bawah dir (proses dev bisa ber-cwd di subfolder, mis. dir/web). Link project lain di port yang sama
-// tidak tersentuh. Mengembalikan jumlah link yang baru dicabut.
-func (s *Store) RevokeByPortAndProject(ctx context.Context, port int, dir string, now time.Time) (int64, error) {
+// RevokeByPortAndProject mencabut link (share dan owner) pada satu port yang milik project tertentu: kolom
+// `project` (cwd penuh) adalah dir atau di bawah dir (proses dev bisa ber-cwd di subfolder, mis. dir/web), ATAU
+// kolom `project_name` sama dengan name (menutup kasus cwd di luar folder project). Link project lain di port yang
+// sama tidak tersentuh. dir dan name kosong tidak pernah mencocokkan apa pun. Mengembalikan jumlah yang baru dicabut.
+func (s *Store) RevokeByPortAndProject(ctx context.Context, port int, dir, name string, now time.Time) (int64, error) {
 	dir = strings.TrimRight(dir, "/")
-	if dir == "" {
+	if dir == "" && name == "" {
 		return 0, nil // jangan pernah mencocokkan semua project
 	}
+	// Bagian yang kosong diganti kondisi palsu supaya tidak mencocokkan "" ke baris mana pun.
+	cond, args := []string{}, []any{unix(now), port}
+	if dir != "" {
+		cond = append(cond, `project = ? OR substr(project, 1, length(?)) = ?`)
+		args = append(args, dir, dir+"/", dir+"/")
+	}
+	if name != "" {
+		cond = append(cond, `(project_name <> '' AND project_name = ?)`)
+		args = append(args, name)
+	}
 	res, err := s.db.ExecContext(ctx,
-		`UPDATE links SET revoked_at = ? WHERE port = ? AND revoked_at IS NULL
-		 AND (project = ? OR substr(project, 1, length(?)) = ?)`,
-		unix(now), port, dir, dir+"/", dir+"/")
+		`UPDATE links SET revoked_at = ? WHERE port = ? AND revoked_at IS NULL AND (`+strings.Join(cond, " OR ")+`)`, args...)
 	if err != nil {
 		return 0, err
 	}

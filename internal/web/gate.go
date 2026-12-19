@@ -21,6 +21,8 @@ import (
 	"devgate/internal/discover"
 	"devgate/internal/links"
 	"devgate/internal/ownerauth"
+	"devgate/internal/projects"
+	"devgate/internal/runner"
 	"devgate/internal/store"
 )
 
@@ -43,11 +45,11 @@ type ownerAuth interface {
 
 // linkService adalah bagian links.Service yang dipakai handler gate.
 type linkService interface {
-	CreateShare(ctx context.Context, port int, label string) (string, store.Link, error)
-	CreateOwner(ctx context.Context, port int) (string, error)
+	CreateShareFor(ctx context.Context, port int, label, projectName string) (string, store.Link, error)
+	CreateOwnerFor(ctx context.Context, port int, projectName string) (string, error)
 	Revoke(ctx context.Context, id int64) error
-	RevokeAll(ctx context.Context, port int) error
-	RevokeProject(ctx context.Context, port int, dir string) (int64, error)
+	RevokeAll(ctx context.Context, port int) (int64, error)
+	RevokeProject(ctx context.Context, port int, dir, name string) (int64, error)
 	ListShare(ctx context.Context) ([]store.Link, error)
 }
 
@@ -293,7 +295,7 @@ func (g *gate) open(w http.ResponseWriter, r *http.Request, _ string) {
 	if !decode(w, r, &in) {
 		return
 	}
-	tok, err := g.svc.CreateOwner(r.Context(), in.Port)
+	tok, err := g.svc.CreateOwnerFor(r.Context(), in.Port, g.projectNameFor(r.Context(), in.Port))
 	if err != nil {
 		svcErr(w, err)
 		return
@@ -325,7 +327,7 @@ func (g *gate) createLink(w http.ResponseWriter, r *http.Request, _ string) {
 		writeErr(w, http.StatusBadRequest, "label maksimal 100 karakter")
 		return
 	}
-	tok, l, err := g.svc.CreateShare(r.Context(), in.Port, in.Label)
+	tok, l, err := g.svc.CreateShareFor(r.Context(), in.Port, in.Label, g.projectNameFor(r.Context(), in.Port))
 	if err != nil {
 		svcErr(w, err)
 		return
@@ -366,28 +368,74 @@ func (g *gate) revokeAll(w http.ResponseWriter, r *http.Request, _ string) {
 		return
 	}
 	var in struct {
-		Project string `json:"project"` // nama folder; diisi tombol di baris project, kosong untuk baris manual
+		// Project: nama folder, diisi tombol di baris project. Field TIDAK ADA = per port (semua link di port itu,
+		// baris manual). Ada tetapi `null` atau "" = 400 (jangan diam-diam jatuh ke per port yang lebih luas).
+		Project json.RawMessage `json:"project"`
 	}
 	if !decode(w, r, &in) {
 		return
 	}
-	if in.Project == "" { // per port: semua link di port itu (baris manual)
-		if err := g.svc.RevokeAll(r.Context(), port); err != nil {
+	if in.Project == nil {
+		n, err := g.svc.RevokeAll(r.Context(), port)
+		if err != nil {
 			writeErr(w, http.StatusInternalServerError, "terjadi kesalahan")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": n})
 		return
 	}
-	// Per port DAN project (keputusan pemilik 2026-12-19): hanya link yang dibuat untuk folder project itu.
-	p, ok := g.resolve(w, in.Project)
+	var name string
+	if err := json.Unmarshal(in.Project, &name); err != nil || name == "" {
+		writeErr(w, http.StatusBadRequest, "project tidak valid")
+		return
+	}
+	// Per port DAN project (keputusan pemilik 2026-12-19): hanya link milik folder project itu.
+	p, ok := g.resolve(w, name)
 	if !ok {
 		return
 	}
-	n, err := g.svc.RevokeProject(r.Context(), port, p.Dir)
+	n, err := g.svc.RevokeProject(r.Context(), port, p.Dir, p.Name)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "terjadi kesalahan")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "revoked": n})
+}
+
+// projectNameFor mencari nama folder project runner untuk port: (1) project yang kini running/blocked di port itu,
+// (2) project yang folder-nya memuat cwd listener loopback di port itu. Kosong bila tak diketahui (mis. server
+// manual di luar folder project); link tetap sah dan tetap dikenali lewat cwd-nya.
+func (g *gate) projectNameFor(ctx context.Context, port int) string {
+	ls, err := g.scan(ctx)
+	if err != nil {
+		return ""
+	}
+	for name, st := range g.runner.StatusAllWith(ls, nil) {
+		if (st.State == runner.StateRunning || st.State == runner.StateBlocked) && st.Port == port {
+			return name
+		}
+	}
+	if g.cfg.ProjectsRoot == "" {
+		return ""
+	}
+	cwd := ""
+	for _, l := range ls {
+		if l.Port == port && l.Addr == "127.0.0.1" && l.Project != "" {
+			cwd = l.Project
+			break
+		}
+	}
+	if cwd == "" {
+		return ""
+	}
+	ps, err := projects.Scan(g.cfg.ProjectsRoot, g.cfg.ExcludeDirs)
+	if err != nil {
+		return ""
+	}
+	for _, p := range ps {
+		if cwd == p.Dir || strings.HasPrefix(cwd, p.Dir+"/") {
+			return p.Name
+		}
+	}
+	return ""
 }

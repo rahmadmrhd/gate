@@ -145,8 +145,10 @@ Tugasnya:
   service memasang cookie dan membalas 302 ke URL tanpa `?t=`; bila tidak valid, 401 polos.
 - **Umur sesi:** `sessions.expires_at` = `min(sekarang + 24 jam, links.expires_at)`. Cookie dari
   penukaran pada jam ke-23 tidak hidup melewati jam ke-24 link.
-- **Link `owner`:** tidak muncul di daftar link bagikan. Setiap port punya tombol "Cabut semua
-  akses" yang mencabut link `share` dan `owner` untuk port itu.
+- **Link `owner`:** tidak muncul di daftar link bagikan. "Cabut semua akses" mencabut link `share` dan
+  `owner`: tombol di baris project hanya mencabut link milik project itu di port-portnya (per port DAN project,
+  putaran 17-18); tombol di baris manual mencabut semua link di port itu. Link mencatat jalur cwd penuh dan (sejak
+  putaran 18) nama folder project runner bila diketahui saat dibuat.
 - **Hak akses deteksi:** auth service berjalan sebagai user yang sama dengan project dev. Proses
   milik user lain tetap tampil (dari `ss`), tanpa nama project bila `cwd` tidak terbaca.
 - **Daftar blokir bawaan:** 22, 25, 80, 443, 3306, 5432, 6379, 11211, 27017, 9200, dan port gate.
@@ -238,8 +240,8 @@ Tugasnya:
     context request; log punya batas baris dan byte.
   - Port tetap tersimpan yang ternyata tidak sah (masuk blocklist/di luar rentang) diganti port baru
     (juga bila sedang dipakai proses lain, putaran 9) dan dicatat lewat `slog.Warn`; konflik port antar project ditandai `store.ErrPortTaken`.
-  - `Status.CommandID` dan `StatusAllWith` (satu kali scan `ss` per request, hasilnya dibagi dengan baris manual dan
-    port yang dilewati; putaran 13-14) dipakai `/api/folders`; Restart tanpa
+  - `Status.CommandID` dan `StatusAllWith` (satu kali scan `ss` per request, hasilnya dibagi dengan baris manual;
+    putaran 13-14) dipakai `/api/folders`; Restart tanpa
     `commandId` memakai perintah terakhir (tetap divalidasi).
   - Sesi kedaluwarsa dibersihkan berkala (`PurgeExpired`, tiap jam) dan satu link maksimal 20 sesi (penukaran dengan cookie sah milik link yang sama memakai ulang sesi, putaran 9).
   - Langkah TOTP terakhir disimpan lewat `StepStore` supaya anti-replay bertahan setelah restart.
@@ -271,12 +273,12 @@ Tugasnya:
    `project_listen_history` (diubah di putaran 3, butir 2: beberapa port, bukan satu; aturan pencatatan
    disempurnakan di putaran 4 dan 5, lihat tabel `project_listen_history` di "Model data"). Saat project
    stopped/exited, `/api/folders` mengirim
-   `ports` = port tetap + port listen yang tercatat (tanpa duplikat) KECUALI port yang kini dipakai proses
-   lain (dilewati dan dilaporkan di `skippedPorts`; putaran 12, K1) dan UI mencabut `ports`; saat
+   `ports` = port tetap + port listen yang tercatat (tanpa duplikat), SEMUANYA (aturan "lewati port yang kini dipakai
+   proses lain" dari putaran 12/17 dihapus di putaran 18) dan UI mencabut `ports`; saat
    running/starting/blocked `ports` hanya port yang sedang dipakai. Per port DAN project (diubah putaran 17, K4;
    semula "per-port, bukan per-folder"): tombol di baris project hanya mencabut link yang kolom `links.project`-nya
-   folder project itu atau subfoldernya, pada port-port di `ports`; link project lain di port yang sama tidak
-   tersentuh. Tombol di baris manual tetap per port (semua link di port itu). Nilai lama tidak dihapus saat app kembali ke port tetap,
+   folder project itu atau subfoldernya, ATAU yang kolom `links.project_name`-nya nama folder project itu (putaran 18),
+   pada port-port di `ports`; link project lain di port yang sama tidak tersentuh. Tombol di baris manual tetap per port (semua link di port itu). Nilai lama tidak dihapus saat app kembali ke port tetap,
    supaya link di port lama tetap bisa dicabut.
 2. **PGID tidak didaur ulang diam-diam.** `pgid` dinolkan segera setelah proses induk selesai bila grup
    kosong; bila anggota yatim masih hidup, goroutine pemantau memeriksa tiap 500 ms sampai grup kosong.
@@ -553,7 +555,8 @@ setelah pencabutan (K2).
    berlaku bila sesi lama dicabut, dan config eksplisit `gate_s` justru terpengaruh (bocor). Langkah upgrade
    eksplisit dan berurutan ada di `docs/INSTALL.md` ("Upgrade dari cookie `gate_s`"): (a) hapus
    `access_cookie` dari config (atau isi `__Host-gate_s`); (b) pasang map baru; (c) hentikan devgate, jalankan
-   `gate revoke-all -config ...`, lalu mulai devgate dan reload nginx bersamaan. `config.example.json` tidak
+   `gate revoke-all -config ...`, reload nginx (map baru aktif), baru start devgate (urutan diperbaiki di putaran 17, Q1:
+   reload SEBELUM start, supaya tak ada jeda tempat Gate menerbitkan `__Host-gate_s` ke nginx yang masih memakai map lama). `config.example.json` tidak
    lagi menulis `access_cookie`. Pilihan mekanisme: subcommand `gate revoke-all` (menandai semua link
    dicabut, sehingga sesi turunannya tak berlaku; `Store.RevokeAllLinks`), bukan perintah `sqlite3` mentah,
    karena tak butuh CLI sqlite dan memakai jalur pencabutan yang sama dengan UI. Tes:
@@ -584,16 +587,10 @@ pemeriksaan yang bersangkutan.
 
 ### Putaran perbaikan 12 (2026-12-19, dua keputusan pemilik produk dan temuan review akhir)
 
-**K1 (disetujui pemilik produk 2026-12-19): "Cabut semua akses" pada project berhenti melewati port yang kini
-dipakai proses lain.** Alasan: port listen tidak unik antar project; mencabut port riwayat yang kini dipakai
-project lain akan memutus akses ke sana. `/api/folders` untuk state stopped/exited mengirim `ports` = port tetap
-+ riwayat KECUALI port yang kini listen (project mati tak punya listener, jadi pemakainya proses lain, termasuk
-project lain yang running), dan `skippedPorts` = daftar `{port, by}` (`by` = nama folder pemakai). UI menampilkan
-"Port X dilewati (sedang dipakai Y)" di baris, di konfirmasi, dan di pesan hasil; `revokeAll` hanya mencabut
-`ports`. Port yang dilewati tetap bisa dicabut lewat baris manual miliknya sendiri. Scan listener gagal -> tidak
-ada yang dilewati (perilaku lama; tak ada data untuk memutuskan). Butir spek "Cabut semua akses tepat sasaran"
-(putaran 2 butir 1) sudah diubah; risiko "cabut lintas project" ditutup. Tes: `TestStoppedProjectSkipsPortsInUseByOthers`,
-`TestStoppedProjectSkipsNothingWhenScanFails`, `TestUISkippedPortsLogic`.
+**K1 (DIGANTI di putaran 18, R2).** Putaran 12 memutuskan baris project berhenti melewati port riwayat yang kini dipakai proses
+lain dan melaporkannya di `skippedPorts`. Aturan itu DIHAPUS pada 2026-12-19 (lihat "Putaran perbaikan 18"): sesudah pencabutan
+menjadi per port DAN project (K4) tak ada lagi yang perlu dilewati. Butir "Cabut semua akses tepat sasaran" (putaran 2
+butir 1) mengikuti aturan terbaru.
 
 **K2 (disetujui pemilik produk 2026-12-19): websocket setelah pencabutan = batasan yang didokumentasikan.**
 Koneksi yang sudah terbuka hidup sampai ditutup klien (auth hanya di request upgrade); sambungan baru ditolak.
@@ -623,10 +620,10 @@ Temuan review akhir (semua sesuai spek):
   diekspor sebagai `runner.MaxStopDuration` dan `runner.MaxRestartDuration`; tes membandingkan `app.js` dengan
   keduanya. `REFRESH_WAIT_MS` tetap diturunkan dari `API_TIMEOUT_MS` (refresh hanya berisi GET). Pesan galat
   menyebut batas yang dipakai. Tes: `TestUITimeoutsExceedServerLimits`, `TestUIApiBodyTimeoutIsError`.
-- **G2 Satu snapshot listener per request.** `/api/folders` memindai SEKALI; hasilnya dipakai untuk `inUse`
-  (port yang dilewati), baris manual, dan status lewat `Runner.StatusAllWith(listeners, scanErr)`
+- **G2 Satu snapshot listener per request.** `/api/folders` memindai SEKALI; hasilnya dipakai untuk baris manual dan
+  status lewat `Runner.StatusAllWith(listeners, scanErr)`
   (`StatusAll` lama dihapus di putaran 14; tesnya dipindah). Satu snapshot membuat respons KONSISTEN antar bagiannya
-  (status, port yang dilewati, baris manual tidak saling bertentangan); ia TIDAK mencegah proses yang baru listen
+  (status dan baris manual tidak saling bertentangan); ia TIDAK mencegah proses yang baru listen
   sesudah pindai (lihat batasan di putaran 14, M1). Tes: `TestFoldersUsesSingleListenerSnapshot`, `TestStatusAllWithDoesNotScan`.
 - **G3 `refreshFresh` tidak menunggu promise basi.** Setelah batas tunggu, refresh yang menggantung dilepas
   (`refreshing = null`) sehingga refresh berikutnya benar-benar baru; `finally` refresh lama tidak menghapus refresh
@@ -706,32 +703,29 @@ Temuan review akhir (semua sesuai spek):
   membuat tes gagal.
 - **Menunggu keputusan pemilik, SENGAJA tidak dikerjakan:** P1 (port yang dilewati tidak punya baris manual bila listener
   hanya di `::1` atau `0.0.0.0`, jadi tak bisa dicabut lewat baris sendiri) dan P2 (cabut lintas project saat kedua project
-  berhenti dan keduanya memiliki port riwayat yang sama). KEDUANYA diputuskan pemilik dan dikerjakan di putaran 17
-  (K3 dan K4).
+  berhenti dan keduanya memiliki port riwayat yang sama). KEDUANYA diputuskan pemilik pada 2026-12-19 (K3 dan K4,
+  putaran 17); K3 kemudian digantikan oleh penghapusan aturan "lewati" di putaran 18 (R2).
 
 ### Putaran perbaikan 17 (2026-12-19, dua keputusan pemilik produk dan temuan review akhir)
 
-**K3 (disetujui pemilik produk 2026-12-19; menyempurnakan K1 putaran 12).** Port riwayat project berhenti dilewati HANYA
-bila listener-nya lolos `discover.Eligible` (bind `127.0.0.1` dan port diizinkan), sehingga port yang dilewati
-selalu punya baris manual untuk dicabut. Listener `::1` atau `0.0.0.0` TIDAK membuat port dilewati: port itu tetap
-dicabut dari baris project (listener seperti itu bukan target yang bisa dibuka/dibagikan Gate, jadi tak ada link
-sah milik proses itu). Alasan: tanpa syarat ini port yang dilewati tak bisa dicabut lewat baris mana pun. Butir K1
-putaran 12 ("kini listen oleh proses di luar project") dipersempit dengan syarat ini. Bila beberapa soket memakai satu
-port, nama pemakai yang terbaca menang atas "(tanpa nama)" (Q5). Tes: `TestStoppedProjectSkipsPortsInUseByOthers`
-(kasus `0.0.0.0`, `::1`, dan dua soket).
+**K3 (DIGANTI di putaran 18, R2).** Syarat `discover.Eligible` untuk melewati port riwayat ikut dihapus bersama aturan "lewati"
+(lihat putaran 18). Bagian K3 yang masih berlaku: bila beberapa soket memakai satu port, soket berproject menang atas yang
+tanpa project (diperluas ke `discover.Eligible` dan `Lookup` di putaran 18, S2).
 
 **K4 (disetujui pemilik produk 2026-12-19): cabut per port DAN project.** Tombol "Cabut semua akses" di baris project
 mengirim `{"project": <nama folder>}` ke `POST /api/ports/{port}/revoke-all`; server mencocokkan `links.project`
-(jalur cwd penuh) dengan folder project di `projects_root` (jalur itu sendiri, subfoldernya `dir/...`, dan jalur nyata
-setelah symlink diselesaikan): `Store.RevokeByPortAndProject`, `links.Service.RevokeProject`. Awalan nama mirip
+(jalur cwd penuh) dengan folder project di `projects_root` (jalur itu sendiri atau subfoldernya `dir/...`; `dir` sudah
+jalur nyata hasil `projects.Resolve`): `Store.RevokeByPortAndProject`, `links.Service.RevokeProject`. (Putaran 18, R1: juga
+dengan nama project tercatat; R6: tanpa `EvalSymlinks` di service.) Awalan nama mirip
 (`app` vs `appx`) tidak cocok; folder tak dikenal -> 404 tanpa mencabut apa pun; project tanpa link -> `revoked: 0`.
 Baris manual dan body `{}` tetap per port (semua link di port itu). Alasan: port listen tidak unik antar project, dan
 mencabut dari baris A tidak boleh mematikan link B yang hanya kebetulan memakai port riwayat yang sama (risiko "cabut
-lintas project" ditutup, termasuk saat kedua project berhenti). Batasan yang diketahui: app yang cwd-nya di luar folder
-project (mis. symlink keluar dari `projects_root`) tak tercabut dari baris project; cabut lewat baris manual port itu.
+lintas project" ditutup, termasuk saat kedua project berhenti). Batasan yang diketahui (DIPERSEMPIT di putaran 18, R1): app yang cwd-nya di luar folder
+project kini tercabut lewat nama project yang tercatat di link; yang tetap tak tercabut dari baris project hanya link LAMA
+(dibuat sebelum kolom nama ada) dan link server manual dengan cwd di luar folder; cabut lewat baris manual port itu.
 Butir spek "Cabut semua akses tepat sasaran" (putaran 2 butir 1) sudah diubah. Tes: `TestRevokeAllByProjectOnlyTouchesThatProjectsLinks`
 (dua project, link A tidak tercabut saat cabut dari B; subfolder; nama mirip; tanpa link; 404; per port),
-`TestRevokeByPortAndProject`, `TestRevokeProjectMatchesRealPathAndLeavesOthers`, `TestUIRevokeAllSendsProjectOnlyFromProjectRows`.
+`TestRevokeByPortAndProject`, `TestUIRevokeAllSendsProjectOnlyFromProjectRows` (tes symlink service dipindah di putaran 18, R6).
 
 Temuan reviewer (tiap klaim diverifikasi di kode lebih dulu):
 - **Q1 TERKONFIRMASI.** Urutan upgrade `start devgate` lalu `reload nginx` memberi jeda tempat Gate sudah menerbitkan
@@ -743,13 +737,68 @@ Temuan reviewer (tiap klaim diverifikasi di kode lebih dulu):
 - **Q3 TERKONFIRMASI.** `#msg` berada di luar `#app` (terlihat di layar login), dialog `showModal` tetap di atas login, dan
   `revokeLink`/share-create tidak menangani 401. Kini `showLogin` memanggil `dropPendingUi()` (batalkan refresh, naikkan
   `actionSeq` sehingga pesan `revokeAll` yang tertunda tak ditulis, kosongkan pesan, tutup dialog Bagikan dan custom) dan
-  `actionError(e)` (401 -> `showLogin`) dipakai `revokeLink` dan galat share-create. Dialog custom tidak diubah: 401 di sana
-  bisa berarti password salah. Tes: `TestUISessionExpiryDropsPendingUi` (lima mutasi masing-masing membuatnya gagal).
+  `actionError(e)` (401 -> `showLogin`) dipakai `revokeLink` dan galat share-create. (Catatan DIKOREKSI di putaran 18, S5a: semula tertulis dialog custom tidak diubah karena "401 bisa berarti password salah";
+  itu keliru, `checkPassword` membalas 403 untuk password salah, jadi 401 di endpoint custom selalu sesi habis.) Tes: `TestUISessionExpiryDropsPendingUi` (lima mutasi masing-masing membuatnya gagal).
 - **Q4 DITOLAK (tidak diubah).** nginx menurunkan huruf `Host` sebelum mencocokkan `server_name` regex dan mengisi `$host`,
   jadi `~` (case-sensitive) sudah cukup: e2e baru (i) memastikan `Host` berhuruf besar menghasilkan 200 dengan cookie sah,
   401 tanpa cookie, dan penukaran 302, sama dengan huruf kecil. Hanya tes e2e yang ditambah sebagai penjaga.
 - **Q5 TERKONFIRMASI.** `inUse` hanya mengambil entri pertama; kini nama yang terbaca menimpa "(tanpa nama)". Tes di
   `TestStoppedProjectSkipsPortsInUseByOthers` (kasus `tengah`).
+
+### Putaran perbaikan 18 (2026-12-19, keputusan pemilik produk dan temuan review atas putaran 16-17)
+
+**R1 (keputusan pemilik 2026-12-19, disetujui pemilik produk): simpan nama project pada link.** Tabel `links` mendapat kolom
+`project_name TEXT NOT NULL DEFAULT ''` (migrasi `ALTER TABLE` otomatis dan idempoten pada database lama; link lama bernama
+kosong). Diisi saat link dibuat (share lewat `POST /api/links`, owner lewat `POST /api/open`) oleh `gate.projectNameFor`:
+(1) project runner yang kini running/blocked di port itu, atau (2) project yang folder-nya memuat cwd listener 127.0.0.1 di
+port itu; tak diketahui -> kosong. Pencabutan dari baris project (`RevokeProject`/`RevokeByPortAndProject`) mencocokkan cwd
+(folder atau subfolder) ATAU nama project (nama kosong tak pernah cocok). Alasan: link untuk app yang cwd-nya di luar folder
+project tidak lagi lolos dari tombol baris project. UI membaca `revoked` dari respons (jumlah dari server, juga untuk per port);
+bila semua port berhasil tetapi total 0 menulis "Tidak ada akses aktif untuk dicabut." alih-alih mengaku "dicabut".
+Batasan yang tersisa: link lama tanpa nama dan link server manual dengan cwd di luar folder (cabut lewat baris manual port itu).
+Tes: `TestRevokeByPortAndProjectName`, `TestOpenMigratesLinksWithoutProjectName`, `TestRevokeProjectMatchesCwdOrRecordedName`,
+`TestLinkRecordsProjectName`, `TestRevokeAllByProjectMatchesRecordedNameOutsideFolder`, `TestCreateLinkRecordsProjectName`,
+`TestUIRevokeLogic`.
+
+**R2 (keputusan pemilik 2026-12-19, disetujui pemilik produk): hapus aturan "lewati".** Baris project mencabut link miliknya di
+SEMUA port tetap + riwayat, tanpa melewati port yang dipakai project lain. `skippedPorts`, perhitungan `inUse`, teks UI "port
+dilewati", dan tes terkait dihapus. Alasan: sejak K4 (putaran 17) pencabutan per port DAN project tidak bisa memutus link project
+lain, jadi melewati port tak lagi melindungi apa pun dan hanya menambah kasus khusus. K1 (putaran 12) dan K3 (putaran 17)
+digantikan; butir yang bertentangan (putaran 2 butir 1, catatan implementasi, G2) sudah diubah. `ports` dari `/api/folders`
+kini selalu = port tetap + riwayat (tes `TestStoppedProjectPortsIncludeHistoryEvenIfInUse`). Risiko "stale data saat project lain
+mulai listen" (M1 putaran 14) ikut berkurang: yang tercabut hanya link project yang diklik.
+
+**R3 Nomor sesi UI (`uiEpoch`).** `dropPendingUi()` menaikkan `uiEpoch`; `guardEpoch()` ditangkap saat aksi dimulai dan dicek
+sebelum menulis pesan atau me-refresh di tiga jalur: pesan pertama `revokeAll` (TIDAK memakai `actionSeq`; `reportRevoke`),
+`late()` dialog Bagikan (`lateShare`), dan `folderAction` (`finishFolderAction`). Tulis ulang pesan revokeAll tetap memakai
+`actionSeq` juga. Tes node `TestUIActionsFinishingAfterLoginScreenWriteNothing` (aksi yang selesai sesudah `showLogin`) dengan
+tujuh mutasi; satu pemeriksaan (`alive()` pada tulis ulang) setara secara perilaku dengan `actionSeq++` di `dropPendingUi`
+sehingga tidak ada mutasi yang membedakannya (pertahanan berlapis).
+
+**R4 Dokumen.** Komentar `app.js` ("per-port" -> per port dan project), butir "Aturan akses/Link owner" (spek), urutan upgrade
+(stop devgate, `revoke-all`, reload nginx, baru start devgate; sesuai INSTALL dan Q1 putaran 17), dan checklist (butir cabut
+per project, tanpa "dilewati", pesan netral, nama project, sesi habis) disinkronkan.
+
+**R5 Field `project`.** Di body `revoke-all`, field tak ada = per port (perilaku lama); `null`, `""`, atau bukan string = 400
+(tidak diam-diam jatuh ke per port yang lebih luas). Memakai `json.RawMessage` (bukan `*string`) karena `*string` tak bisa
+membedakan field absen dari `null`. Tes: `TestRevokeAllProjectFieldValidation`.
+
+**R6 Tanpa `EvalSymlinks` di service.** `links.Service.RevokeProject` tidak lagi menyelesaikan symlink: `dir` sudah jalur nyata
+dari `projects.Resolve`. Tes symlink dipindah ke handler (`TestRevokeAllByProjectViaSymlinkInsideRoot`: symlink di dalam
+`projects_root`).
+
+**S2 (review Gemini) `Eligible`/`Lookup`.** Bila satu port punya beberapa soket 127.0.0.1 dan yang pertama tanpa project, soket
+berproject menggantikannya (`discover.Eligible`; `Lookup` memakai `lookupIn`). Tes: `TestEligibleAndLookupPreferSocketWithProject`.
+
+**S4 Dialog Bagikan saat sesi habis.** `dropPendingUi()` memanggil `shareClosed()` sinkron (tidak menunggu event `close` yang
+asinkron); `lateShare` hanya menulis `#msg` bila `actionSeq` masih sama dengan saat klik dan `#app` tidak tersembunyi, dan
+tetap me-refresh agar link baru muncul.
+
+**S5a (koreksi spek, 2026-12-19; disetujui pemilik produk lewat perintah memperbaiki semua temuan sesuai spek).** Catatan Q3
+putaran 17 yang menyebut 401 di dialog custom "bisa berarti password salah" KELIRU: `checkPassword` membalas 403 untuk password
+salah. Niat spek tetap: sesi habis menutup dialog dan membuka layar login. Kini `customSubmit` memakai `customErrorMsg(e)`:
+401 -> `showLogin()` (tanpa pesan), selain itu (termasuk 403) pesan di `#custom-msg`. Tes: `TestUICustomSubmitTreatsOnly401AsSessionExpiry`,
+`TestUISessionExpiryDropsPendingUi`.
 
 ### Keamanan (poin yang wajib dipenuhi)
 

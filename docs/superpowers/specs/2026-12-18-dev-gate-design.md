@@ -527,14 +527,39 @@ bertentangan (butir-butir itu sudah diubah di tempatnya, bukan hanya diberi cata
    INSTALL, checklist, dan tes ikut berganti. Awalan `__Host-` membuat browser mewajibkan `Secure`, `Path=/`, dan
    TANPA `Domain`; `devhost.go` sudah memasang ketiganya (tes memeriksa `Set-Cookie`), sehingga situs saudara
    tak bisa menanam cookie bernama sama dari subdomain lain. Validasi nama tetap token RFC 6265 (`__Host-`
-   sah). `owner_cookie` (`gate_owner`) TIDAK diubah. **Cookie lama `gate_s` otomatis tak berlaku**: tidak
-   dikenali sebagai cookie akses (e2e: 401), sehingga pengunjung perlu membuka ulang link bagikan, dan nginx
-   tidak lagi membuangnya dari request ke app dev. Pemilik yang sudah memasang config sendiri dengan
-   `access_cookie` eksplisit tidak terpengaruh. Catatan: `__Host-` hanya tersimpan lewat HTTPS (Cloudflare
-   sudah HTTPS; e2e memakai header manual).
+   sah). `owner_cookie` (`gate_owner`) TIDAK diubah. Catatan: `__Host-` hanya tersimpan lewat HTTPS
+   (Cloudflare sudah HTTPS; e2e memakai header manual). Soal instalasi lama, lihat "Putaran perbaikan 10"
+   butir 1 (revisi: cookie lama TIDAK otomatis tak berlaku; sesi lama harus dicabut lewat langkah upgrade).
 
 **Tetap terbuka (sengaja tidak disentuh):** filter cabut-akses lintas project (port listen tidak unik antar
 project) dan websocket yang masih hidup setelah link dicabut.
+
+### Putaran perbaikan 10 (2026-12-19, temuan review putaran 9)
+
+1. **Upgrade dari `gate_s`: semua akses lama dicabut (keputusan pemilik produk 2026-12-19, disetujui pemilik).**
+   Alasan: tanpa map transisi, instalasi yang masih memakai `access_cookie` `"gate_s"` (config.example.json
+   lama menulisnya eksplisit) tetap menerbitkan `gate_s`, sedangkan map nginx baru hanya membuang
+   `__Host-gate_s`, sehingga cookie akses bocor ke app dev. Klaim putaran 9 "cookie lama otomatis tak
+   berlaku" dan "`access_cookie` eksplisit tidak terpengaruh" DIBETULKAN: yang benar, cookie lama hanya tak
+   berlaku bila sesi lama dicabut, dan config eksplisit `gate_s` justru terpengaruh (bocor). Langkah upgrade
+   eksplisit dan berurutan ada di `docs/INSTALL.md` ("Upgrade dari cookie `gate_s`"): (a) hapus
+   `access_cookie` dari config (atau isi `__Host-gate_s`); (b) pasang map baru; (c) hentikan devgate, jalankan
+   `gate revoke-all -config ...`, lalu mulai devgate dan reload nginx bersamaan. `config.example.json` tidak
+   lagi menulis `access_cookie`. Pilihan mekanisme: subcommand `gate revoke-all` (menandai semua link
+   dicabut, sehingga sesi turunannya tak berlaku; `Store.RevokeAllLinks`), bukan perintah `sqlite3` mentah,
+   karena tak butuh CLI sqlite dan memakai jalur pencabutan yang sama dengan UI. Tes:
+   `TestRevokeAllRevokesLinksAndSessions`, `TestRevokeAllLinks` (store).
+2. **Peringatan startup untuk nama lama.** `config.Load` menulis `slog.Warn` bila `access_cookie` = `"gate_s"`
+   (tetap diterima agar instalasi tidak putus). Tes: `TestLoadWarnsOnLegacyAccessCookieName`.
+3. **Duplikat cookie: trim hanya spasi/tab.** `dupAccessCookie` memakai `strings.Trim(name, " \t")`
+   (bukan `TrimSpace`), karena spasi Unicode (U+2000, U+00A0, U+0085) tidak dibuang `net/http` dan tidak boleh
+   membuat nama beda dianggap cookie akses. Tes: `TestDuplicateAccessCookieUnicodeSpaceNotDuplicate`.
+4. **Penjelasan cookie ganda diperbaiki.** Dengan `__Host-` browser menolak cookie ber-Domain induk, jadi
+   dua cookie akses hanya bisa datang dari klien non-browser (curl) atau nama tanpa awalan itu; penolakan
+   ganda di Go adalah lapis tambahan. Komentar `devhost.go` dan `nginx.conf.example` serta checklist (uji lewat
+   curl) disesuaikan; kontradiksi dengan komentar "situs saudara tak bisa menanam cookie itu" dihilangkan.
+5. **Dokumen kecil.** Komentar `portFor`: `ErrPortInUse` hanya untuk port SAH yang sedang dipakai. Checklist:
+   contoh nama mirip `x__Host-gate_s` dan `__Host-gate_s_x`. Rencana menyebut `ExchangeWithSession`.
 
 ### Keamanan (poin yang wajib dipenuhi)
 

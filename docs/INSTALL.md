@@ -158,11 +158,27 @@ Pastikan `nginx -t` bersih tanpa error. Log akses untuk host dev ditulis ke `/va
 Hal lain yang diatur contoh konfigurasi (baca komentar di dalamnya):
 
 - **error_log host dev dibatasi level `crit`** (`/var/log/nginx/devgate-dev.error.log`). Format tanpa query hanya berlaku untuk access log; error log nginx menulis `request: "GET /?t=TOKEN"` setiap ada galat (mis. app dev mati). Konsekuensinya, galat upstream (`connect() failed`, dst.) tidak tercatat di sana, jadi diagnosis lewat log nginx berkurang; lihat status project dari UI Gate. Untuk debug sementara turunkan ke `error`, lalu kembalikan dan hapus lognya.
-- **Cookie akses Gate dibuang dari request ke app dev** lewat `map $http_cookie $devgate_upstream_cookie` + `proxy_set_header Cookie $devgate_upstream_cookie;`. Nama cookie bawaan `__Host-gate_s` (awalan `__Host-` membuat browser mewajibkan `Secure`, `Path=/`, tanpa `Domain`; Gate sudah memasangnya). Pasang ulang `deploy/nginx.conf.example` bila map-nya masih memakai nama lama `gate_s`. Cookie lama `gate_s` otomatis tak berlaku: pengunjung perlu membuka ulang link bagikan. Bila `access_cookie` di `/etc/devgate/config.json` diubah, **ganti `__Host-gate_s` pada tiga baris regex di `map`** dengan nama yang sama; bila tidak, cookie akses bocor ke app dev. Pola `__Host-gate_s\s*=` juga membuang cookie yang ditulis `__Host-gate_s =nilai` (spasi sebelum `=`). Subrequest `/_auth` dan penukaran token tetap menerima cookie asli.
+- **Cookie akses Gate dibuang dari request ke app dev** lewat `map $http_cookie $devgate_upstream_cookie` + `proxy_set_header Cookie $devgate_upstream_cookie;`. Nama cookie bawaan `__Host-gate_s` (awalan `__Host-` membuat browser mewajibkan `Secure`, `Path=/`, tanpa `Domain`; Gate sudah memasangnya). Instalasi lama yang masih memakai nama `gate_s` wajib mengikuti langkah di "Upgrade dari cookie `gate_s`" di bawah. Bila `access_cookie` di `/etc/devgate/config.json` diubah, **ganti `__Host-gate_s` pada tiga baris regex di `map`** dengan nama yang sama; bila tidak, cookie akses bocor ke app dev. Pola `__Host-gate_s\s*=` juga membuang cookie yang ditulis `__Host-gate_s =nilai` (spasi sebelum `=`). Subrequest `/_auth` dan penukaran token tetap menerima cookie asli.
 - **`client_max_body_size 100m`** di host dev, supaya upload ke app dev tidak dibalas `413` oleh batas bawaan nginx (1 MB). Ubah sesuai kebutuhan. Request **tanpa akses** yang membawa body (mis. POST besar tanpa cookie, atau GET dengan `Content-Length`/chunked) tidak ditulis ke file sementara: `@exchange` membalas `401` untuk method selain GET/HEAD dan untuk request ber-body (`$devgate_has_body`) sebelum nginx membaca body (diuji di `scripts/e2e-nginx.sh`). Batasan: HTTP/2 yang membawa body tanpa `Content-Length` dibalas `413` oleh `client_max_body_size 1` di `@exchange` (tetap tidak ditulis ke disk).
 - **`limit_conn devgate_perip 200`** di host dev: batas request serentak per IP klien (status `429`). Naikkan bila muncul pada pemakaian wajar.
 - **Blok gate** memakai format log tanpa query dan `error_log` level `crit` (`/var/log/nginx/devgate-gate.*.log`), sama seperti host dev.
 - **Header `Cloudflare-CDN-Cache-Control: no-store`** pada host dev (lihat langkah 3).
+
+### Upgrade dari cookie `gate_s` (instalasi lama)
+
+Versi lama menerbitkan cookie akses `gate_s`; versi baru `__Host-gate_s`. Keputusan pemilik produk (2026-12-19): saat upgrade **semua akses lama dicabut**, tanpa map transisi. Ikuti urutan ini:
+
+1. **Config.** Di `/etc/devgate/config.json` **hapus** baris `access_cookie` (atau ganti nilainya jadi `__Host-gate_s`). `config.example.json` lama menulis `"access_cookie": "gate_s"` secara eksplisit; bila dibiarkan, Gate tetap menerbitkan `gate_s` padahal map nginx baru hanya membuang `__Host-gate_s`, sehingga cookie akses **bocor ke app dev**. Gate mencatat peringatan saat start bila nama lama `gate_s` masih dipakai.
+2. **Nginx.** Pasang ulang `map` dari `deploy/nginx.conf.example` (tiga pola `__Host-gate_s`), lalu `sudo nginx -t`.
+3. **Cabut semua akses lama** saat Gate berhenti, lalu mulai ulang Gate dan muat ulang nginx bersamaan:
+
+```bash
+sudo systemctl stop devgate
+sudo -u dev /usr/local/bin/gate revoke-all -config /etc/devgate/config.json   # ganti "dev" sesuai User di devgate.service
+sudo systemctl start devgate && sudo systemctl reload nginx
+```
+
+`gate revoke-all` menandai semua link (share dan owner) sebagai dicabut, sehingga semua sesi lama tak berlaku; link bagikan lama harus dibuat ulang dari UI. Cookie `gate_s` yang tersisa di browser tidak dikenali lagi dan tidak berbahaya. Tanpa langkah 3, sesi lama tetap tersimpan di database sampai kedaluwarsa (maksimal 24 jam).
 
 ### IPv6
 

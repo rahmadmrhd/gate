@@ -9,7 +9,6 @@
   "port_max": 9999,
   "blocklist": [22, 25, 80, 443, 3306, 5432, 6379, 11211, 27017, 9200],
   "owner_cookie": "gate_owner",
-  "access_cookie": "__Host-gate_s",
   "projects_root": "/home/dev/projects",
   "max_running": 8,
   "exclude_dirs": [".wt"]

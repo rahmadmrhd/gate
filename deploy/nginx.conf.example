@@ -36,23 +36,24 @@ map "$http_content_length$http_transfer_encoding" $devgate_has_body {
 # kode app dev (atau pihak yang bisa membaca request-nya) tidak pernah melihat
 # kredensial Gate. Subrequest /_auth dan @exchange tetap menerima Cookie asli.
 #
-# PENTING: nama `gate_s` di bawah harus sama dengan `access_cookie` di
-# /etc/devgate/config.json. Bila nilainya diubah, ganti `gate_s` di tiga baris regex ini.
-# Spasi/tab antara nama dan `=` (`gate_s =x`) dan di depan nama (`Cookie:<TAB>gate_s=x`) ikut dikenali
+# PENTING: nama `__Host-gate_s` di bawah harus sama dengan `access_cookie` di
+# /etc/devgate/config.json (bawaan `__Host-gate_s`; awalan `__Host-` membuat browser mewajibkan Secure, Path=/
+# dan tanpa Domain, jadi situs saudara tak bisa menanam cookie itu dari subdomain lain). Bila nilainya diubah, ganti `__Host-gate_s` di tiga baris regex ini.
+# Spasi/tab antara nama dan `=` (`__Host-gate_s =x`) dan di depan nama (`Cookie:<TAB>__Host-gate_s=x`) ikut dikenali
 # lewat `\s*`: sebagian server (Go, dll.) membuang spasi/tab itu saat membaca nama cookie, jadi map
 # harus ikut membuangnya.
-# Kasus: hanya gate_s -> kosong (header Cookie tidak dikirim); di awal; di tengah atau
-# di akhir. Pemisah `; ` antar cookie lain dipertahankan. Nama mirip (`mygate_s`,
-# `gate_s_x`) tidak ikut terhapus. Batasan: hanya kemunculan PERTAMA yang dibuang, dan
-# browser BISA mengirim lebih dari satu `gate_s` (mis. cookie ber-Domain induk yang
+# Kasus: hanya __Host-gate_s -> kosong (header Cookie tidak dikirim); di awal; di tengah atau
+# di akhir. Pemisah `; ` antar cookie lain dipertahankan. Nama mirip (`my__Host-gate_s`,
+# `__Host-gate_s_x`) tidak ikut terhapus. Batasan: hanya kemunculan PERTAMA yang dibuang, dan
+# browser BISA mengirim lebih dari satu `__Host-gate_s` (mis. cookie ber-Domain induk yang
 # ditanam situs saudara). Karena itu auth service Gate menolak (401) setiap request yang
 # membawa lebih dari satu cookie akses, jadi request seperti itu tidak pernah diteruskan
 # ke app dev dan kemunculan kedua tidak bisa bocor.
 map $http_cookie $devgate_upstream_cookie {
     default                                          $http_cookie;
-    "~^\s*gate_s\s*=[^;]*$"                          "";
-    "~^\s*gate_s\s*=[^;]*;\s*(.*)$"                  "$1";
-    "~^(.*?);\s*gate_s\s*=[^;]*((?:;.*)?)$"          "$1$2";
+    "~^\s*__Host-gate_s\s*=[^;]*$"                   "";
+    "~^\s*__Host-gate_s\s*=[^;]*;\s*(.*)$"           "$1";
+    "~^(.*?);\s*__Host-gate_s\s*=[^;]*((?:;.*)?)$"   "$1$2";
 }
 
 # Redirect HTTP (80) ke HTTPS untuk gate dan host dev.

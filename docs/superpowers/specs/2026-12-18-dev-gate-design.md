@@ -125,6 +125,12 @@ Tugasnya:
 - Klik "Buka" oleh pemilik membuat link `kind=owner` dengan token sekali pakai berumur 60 detik,
   lalu membuka tab baru ke URL penukaran. Cookie akses yang dihasilkan berlaku 24 jam.
 - Link `share` bisa dibuka berkali-kali (beberapa perangkat) sampai `expires_at` atau dicabut.
+- Satu link menyimpan paling banyak **20 sesi** (yang tertua dibuang saat sesi ke-21 dibuat). Agar pengunjung
+  yang membuka ulang link bagikan tidak menghabiskan jatah itu, request penukaran (`/exchange`) yang membawa
+  cookie akses yang masih sah untuk link dan port yang sama **tidak membuat sesi baru**: cukup dialihkan
+  (302) ke URL bersih, tanpa `Set-Cookie`, dan umur sesi tidak diperpanjang (jadi tak pernah melewati
+  `expires_at` link). Cookie ngawur, kosong, atau milik link lain tetap menghasilkan sesi baru (keputusan
+  pemilik 2026-12-19; lihat "Putaran perbaikan 9").
 - Respons untuk host tanpa akses selalu sama (401 polos) baik port itu hidup maupun tidak, supaya
   tidak bisa dipakai untuk memindai port.
 
@@ -194,8 +200,10 @@ Tugasnya:
 - **Audit:** start, stop, dan perubahan custom command ditulis ke log service (journal).
 - **Port tetap per project (ditambahkan 2026-12-18, disetujui pemilik):** port pertama yang dipilih
   untuk sebuah folder disimpan di SQLite (`project_ports`) dan dipakai di setiap start, supaya
-  link bagikan tidak mati setelah restart. Bila port itu sedang dipakai proses lain saat start,
-  start gagal dengan pesan jelas (port tidak berpindah diam-diam).
+  link bagikan tidak mati setelah restart. Bila port sah itu sedang dipakai proses lain saat start,
+  start gagal dengan pesan jelas (port tidak berpindah diam-diam). Port tetap yang tidak sah lagi
+  (blocklist/di luar rentang) tidak pernah dipakai ulang: diganti port baru walau sedang dipakai proses
+  lain (keputusan pemilik 2026-12-19; lihat "Putaran perbaikan 9").
 - **Restart dan log langsung (disetujui pemilik 2026-12-18):** tombol Restart (= Stop lalu Start
   dengan perintah yang sama). Log mengalir lewat SSE (`text/event-stream`); isi awal = 1000 baris
   terakhir.
@@ -227,10 +235,10 @@ Tugasnya:
   - Status project dihitung dari grup proses (bukan hanya proses induk); Stop/Restart tidak terpotong
     context request; log punya batas baris dan byte.
   - Port tetap tersimpan yang ternyata tidak sah (masuk blocklist/di luar rentang) diganti port baru
-    dan dicatat lewat `slog.Warn`; konflik port antar project ditandai `store.ErrPortTaken`.
+    (juga bila sedang dipakai proses lain, putaran 9) dan dicatat lewat `slog.Warn`; konflik port antar project ditandai `store.ErrPortTaken`.
   - `Status.CommandID` dan `StatusAll` (satu kali scan `ss`) dipakai `/api/folders`; Restart tanpa
     `commandId` memakai perintah terakhir (tetap divalidasi).
-  - Sesi kedaluwarsa dibersihkan berkala (`PurgeExpired`, tiap jam) dan satu link maksimal 20 sesi.
+  - Sesi kedaluwarsa dibersihkan berkala (`PurgeExpired`, tiap jam) dan satu link maksimal 20 sesi (penukaran dengan cookie sah milik link yang sama memakai ulang sesi, putaran 9).
   - Langkah TOTP terakhir disimpan lewat `StepStore` supaya anti-replay bertahan setelah restart.
   - Argon2 dibatasi 2 slot paralel (timeout 2 detik) agar login tidak bisa menghabiskan memori;
     kunci rate limit IPv6 memakai /64. Config ketat: `DisallowUnknownFields`, `listen` wajib
@@ -242,9 +250,9 @@ Tugasnya:
     jatuh ke blok gate (404 dari Gate).
   - nginx (diperjelas di putaran perbaikan 2): `Cache-Control: no-store` hanya dipasang di blok port 80
     (redirect yang membawa `?t=`). Blok host dev memakai `Cloudflare-CDN-Cache-Control: no-store`
-    (header CDN, `Cache-Control` milik app tidak disentuh). Cookie `gate_s` dibuang dari header Cookie
+    (header CDN, `Cache-Control` milik app tidak disentuh). Cookie `__Host-gate_s` dibuang dari header Cookie
     yang diteruskan ke app dev, tetapi HANYA kemunculan pertama; karena browser bisa mengirim lebih dari
-    satu `gate_s`, Go menolak (401) request yang membawa lebih dari satu cookie akses. `error_log` level
+    satu `__Host-gate_s`, Go menolak (401) request yang membawa lebih dari satu cookie akses. `error_log` level
     `crit` di blok dev dan gate (token tidak bocor ke log), realip di `deploy/cloudflare-realip.conf`.
     Cache Rule Bypass di Cloudflare wajib (lihat INSTALL).
   - Batasan diketahui: websocket yang sudah terbuka tetap hidup setelah link dicabut.
@@ -283,9 +291,9 @@ Tugasnya:
    method selain GET/HEAD lewat `return` (fase rewrite, sebelum body dibaca; GET/HEAD dengan body ditutup
    di putaran 3, butir 1); `limit_conn` 200 per IP di
    blok host dev. Diuji di `scripts/e2e-nginx.sh` lewat `/proc/<worker>/fd` (dengan kontrol positif).
-7. **Cookie `gate_s` ganda.** Komentar nginx dibetulkan (browser BISA mengirim lebih dari satu). Go
+7. **Cookie `__Host-gate_s` ganda.** Komentar nginx dibetulkan (browser BISA mengirim lebih dari satu). Go
    menolak (401) di `/_auth` dan `/exchange` bila header Cookie mentah memuat lebih dari satu cookie
-   bernama access cookie. Nama cookie TIDAK diganti (rename `__Host-` menunggu keputusan pemilik).
+   bernama access cookie. Nama cookie semula TIDAK diganti; diganti ke `__Host-gate_s` di putaran 9 (butir 4).
 8. **Parameter `t` milik app diteruskan.** `t` dianggap token Gate hanya bila berbentuk token (43 karakter
    base64url) DAN hash-nya ada di tabel `links` (apa pun statusnya: aktif, dicabut, kedaluwarsa,
    terpakai). Selain itu diteruskan apa adanya ke app (tanpa dipaksa ke `@exchange` dan tanpa redirect).
@@ -327,13 +335,13 @@ Tugasnya:
    mencatat semua listener loopback sah milik grup, bukan hanya yang pertama. Galat DB saat membaca/mencatat
    dicatat lewat `slog.Warn` (pencatatan yang gagal diulang pada poll berikutnya). Migrasi DB lama otomatis
    di `store.Open`.
-3. **Nama cookie dengan spasi.** `gate_s =nilai` dibaca `net/http` sebagai `gate_s`, tetapi lolos penghitung
+3. **Nama cookie dengan spasi.** `__Host-gate_s =nilai` dibaca `net/http` sebagai `__Host-gate_s`, tetapi lolos penghitung
    duplikat dan map nginx. Go kini men-`TrimSpace` nama setelah memisah di `=`; map nginx memakai pola
-   `\s*gate_s\s*=` (tiga baris; awalan `\s*` ditambah di putaran 4, butir 5). Diuji di unit test dan
+   `\s*__Host-gate_s\s*=` (tiga baris; awalan `\s*` ditambah di putaran 4, butir 5). Diuji di unit test dan
    `scripts/e2e-nginx.sh` (kasus map).
 4. **Pemeriksaan token dibatasi.** Paling banyak 4 parameter `t` berbentuk token (`maxTokenChecks`) yang
-   diperiksa ke DB per request; selebihnya diabaikan (dianggap parameter app dev, bukan token Gate), supaya
-   satu URL berisi ratusan `t=` tidak memicu ratusan query. Semua `t` tetap dibuang dari URL redirect.
+   diperiksa ke DB per request; lebih dari itu ditolak 401 polos (fail-closed, putaran 9 butir 3; semula "selebihnya diabaikan"), supaya
+   satu URL berisi ratusan `t=` tidak memicu ratusan query dan token Gate di urutan belakang tidak terbawa ke app dev. Semua `t` tetap dibuang dari URL redirect.
 5. **Galat DB pada `KnownToken` tidak meloloskan request.** `links.Service.KnownToken` dan antarmuka
    `accessService` kini mengembalikan `(bool, error)`. Galat membuat `/_auth` dan `/exchange` menjawab `401`
    polos (dicatat `slog.Warn`), bukan menganggap `t` sebagai parameter app. Komentar lama ("galat dianggap
@@ -364,8 +372,8 @@ Tugasnya:
 4. **FD pipa log tidak tertahan.** Goroutine penguras menutup ujung baca saat EOF (semua penulis selesai),
    tidak menunggu Stop; FD tidak naik per project exited (tes). Proses lepas yang masih menulis tidak
    terpengaruh karena EOF baru terjadi setelah semua penulis menutup pipa.
-5. **Map cookie nginx.** Pola kini `^\s*gate_s\s*=` (dan padanannya di pola tengah/akhir lewat `;\s*`),
-   sehingga `Cookie:<TAB>gate_s=S; a=1` tidak lolos ke app dev. E2E menambah kasus tab di depan dan tab
+5. **Map cookie nginx.** Pola kini `^\s*__Host-gate_s\s*=` (dan padanannya di pola tengah/akhir lewat `;\s*`),
+   sehingga `Cookie:<TAB>__Host-gate_s=S; a=1` tidak lolos ke app dev. E2E menambah kasus tab di depan dan tab
    sebelum `=`. **GET HTTP/2 tanpa Content-Length** kini diuji murah di e2e lewat h2c (`http2 on` di port uji,
    `curl --http2-prior-knowledge -T -`): tidak ada file sementara (jaring `client_max_body_size 1`); batasan
    butir 1 putaran 3 tetap berlaku untuk kode status (413, bukan 401 polos).
@@ -485,19 +493,48 @@ Tugasnya:
    berkas; penulis lepas lama tetap hidup di semua kasus. `TestStartRelativeSlashBinaryInProjectDirWorks`
    memastikan `bin/x` executable di folder project (pola `bin/rails server`) tetap jalan.
 
-**Masih terbuka (menunggu pemilik; sengaja tidak dikerjakan di putaran 5):** (a) batas jumlah `t` yang
-diperiksa per request (`maxTokenChecks`, putaran 3 butir 4) saat ini melewatkan sisanya sebagai parameter app;
-menjadikannya fail-closed (tolak 401 bila melebihi batas) mengubah perilaku di spek; (b) "Cabut semua akses"
-pada project `running` tidak ikut mencabut port riwayat (terkait keputusan lintas project: port listen tidak
-unik antar project).
+**Status butir terbuka putaran 5 (diperbarui 2026-12-19):** (a) batas `t` (`maxTokenChecks`) sudah menjadi
+fail-closed (putaran 9, butir 3). (b) "Cabut semua akses" pada project `running` tidak ikut mencabut port
+riwayat: tetap terbuka (terkait keputusan lintas project: port listen tidak unik antar project).
 
 **Sengaja tidak dikerjakan (menunggu pemilik):** filter cabut-akses supaya "Cabut semua akses" tidak memutus
 project lain yang kebetulan memakai port yang sama (port listen tidak unik antar project).
 
-**Masih terbuka (menunggu keputusan pemilik; sengaja tidak dikerjakan):** (a) port tetap yang
-terblokir tetapi sedang dipakai proses lain tetap `ErrPortInUse` (tes
-`TestStickyPortNotAllowedButInUseStaysErrPortInUse` dibiarkan); (b) batas 20 sesi per link; (c) mengganti
-nama cookie akses ke `__Host-`.
+### Putaran perbaikan 9 (2026-12-19, empat keputusan pemilik produk)
+
+Semua butir di bawah **disetujui pemilik produk pada 2026-12-19** dan menggantikan butir spek yang
+bertentangan (butir-butir itu sudah diubah di tempatnya, bukan hanya diberi catatan).
+
+1. **Port tetap yang tak sah diganti walau sedang dipakai.** `Runner.portFor` memeriksa `allowed(port lama)`
+   LEBIH DULU. Port lama di blocklist/di luar rentang tak pernah dipakai lagi: diganti port baru (`slog.Warn`)
+   walau sedang dipakai proses lain. Port lama yang sah dan sedang dipakai tetap `ErrPortInUse` (spek "Port tetap
+   per project"). Alasan: port tak sah tak boleh dipakai ulang demi kestabilan link, dan galat "port dipakai"
+   untuk port yang memang sudah dilarang membingungkan. Tes: `TestStickyPortNotAllowedButInUseIsReplaced`
+   (menggantikan `...StaysErrPortInUse`) dan `TestStickyPortAllowedButInUseStaysErrPortInUse`.
+2. **Batas 20 sesi per link, dengan pemakaian ulang sesi.** Batas tetap 20 (tertua dibuang). `/exchange` yang
+   membawa tepat satu cookie akses sah untuk link yang sama (id link token = id link sesi) dan port yang sama
+   tidak membuat sesi baru: 302 bersih tanpa `Set-Cookie`, tanpa perpanjangan (umur tak melewati `expires_at`
+   link). Lewat `links.Service.ExchangeWithSession` (`Exchange` memanggilnya dengan cookie kosong). Token owner
+   tetap sekali pakai. Alasan: buka-ulang link bagikan tidak boleh menghabiskan jatah 20 sesi dan membuang sesi
+   perangkat lain. Tes: `TestExchangeReusesSessionOfSameLink`, `TestExchangeReusesValidSessionNoNewCookie`.
+3. **Parameter `t` berbentuk token: fail-closed.** Bila jumlah `t` berbentuk token (43 karakter base64url)
+   lebih dari `maxTokenChecks` (4), `/_auth` dan `/exchange` menjawab 401 polos tanpa query DB dan tanpa
+   meneruskan ke app dev, walau cookie sah dan walau salah satunya token Gate sah. `t` yang tak berbentuk
+   token tidak dihitung. Putaran 3 butir 4 ("selebihnya diabaikan") sudah diubah. Alasan: token Gate yang
+   terselip di urutan belakang tidak boleh terbawa ke app. Tes: `TestTooManyTokenShapedParamsDenied`.
+4. **Cookie akses bawaan jadi `__Host-gate_s`.** Default `access_cookie` di config, `config.example.json`,
+   map nginx (tiga pola; `-` di luar kelas karakter adalah literal, tak perlu escape), `scripts/e2e-nginx.sh`,
+   INSTALL, checklist, dan tes ikut berganti. Awalan `__Host-` membuat browser mewajibkan `Secure`, `Path=/`, dan
+   TANPA `Domain`; `devhost.go` sudah memasang ketiganya (tes memeriksa `Set-Cookie`), sehingga situs saudara
+   tak bisa menanam cookie bernama sama dari subdomain lain. Validasi nama tetap token RFC 6265 (`__Host-`
+   sah). `owner_cookie` (`gate_owner`) TIDAK diubah. **Cookie lama `gate_s` otomatis tak berlaku**: tidak
+   dikenali sebagai cookie akses (e2e: 401), sehingga pengunjung perlu membuka ulang link bagikan, dan nginx
+   tidak lagi membuangnya dari request ke app dev. Pemilik yang sudah memasang config sendiri dengan
+   `access_cookie` eksplisit tidak terpengaruh. Catatan: `__Host-` hanya tersimpan lewat HTTPS (Cloudflare
+   sudah HTTPS; e2e memakai header manual).
+
+**Tetap terbuka (sengaja tidak disentuh):** filter cabut-akses lintas project (port listen tidak unik antar
+project) dan websocket yang masih hidup setelah link dicabut.
 
 ### Keamanan (poin yang wajib dipenuhi)
 

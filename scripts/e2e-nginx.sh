@@ -128,7 +128,7 @@ curl -s -D "$T/ex.h" -o /dev/null -H "Host: $DEVH" "$U/?t=$TOKEN"
 grep -q '^HTTP/[0-9.]* 302' "$T/ex.h" || fail "penukaran token harus 302"
 tr -d '\r' < "$T/ex.h" | grep -qi '^location: /$' || { cat "$T/ex.h" >&2; fail "Location harus / tanpa t="; }
 grep -qi '^referrer-policy: no-referrer' "$T/ex.h" || fail "Referrer-Policy kurang"
-ACCESS=$(sed -n 's/^[Ss]et-[Cc]ookie: \(gate_s=[^;]*\).*/\1/p' "$T/ex.h" | tr -d '\r')
+ACCESS=$(sed -n 's/^[Ss]et-[Cc]ookie: \(__Host-gate_s=[^;]*\).*/\1/p' "$T/ex.h" | tr -d '\r')
 [ -n "$ACCESS" ] || fail "tidak ada cookie akses"
 
 BODY=$(curl -s -H "Host: $DEVH" -H "Cookie: $ACCESS" "$U/")
@@ -171,30 +171,34 @@ done
 # (c) cookie akses Gate tidak sampai ke app dev; cookie lain tetap utuh.
 echocookie() { curl -s -H "Host: $DEVH" -H "Cookie: $1" "$U/echo-cookie"; }
 chk() { [ "$2" = "$3" ] || fail "cookie ke app dev ($1): harapan [$3], dapat [$2]"; }
-chk "hanya gate_s" "$(echocookie "$ACCESS")" ""
-chk "gate_s di tengah" "$(echocookie "a=1; $ACCESS; b=2")" "a=1; b=2"
-chk "gate_s di awal" "$(echocookie "$ACCESS; a=1; b=2")" "a=1; b=2"
-chk "gate_s di akhir" "$(echocookie "a=1; b=2; $ACCESS")" "a=1; b=2"
-# Kasus map murni (tanpa auth): tanpa cookie, tanpa gate_s, nama mirip, pemisah tanpa spasi.
+chk "hanya __Host-gate_s" "$(echocookie "$ACCESS")" ""
+chk "__Host-gate_s di tengah" "$(echocookie "a=1; $ACCESS; b=2")" "a=1; b=2"
+chk "__Host-gate_s di awal" "$(echocookie "$ACCESS; a=1; b=2")" "a=1; b=2"
+chk "__Host-gate_s di akhir" "$(echocookie "a=1; b=2; $ACCESS")" "a=1; b=2"
+# Kasus map murni (tanpa auth): tanpa cookie, tanpa __Host-gate_s, nama mirip, pemisah tanpa spasi.
 mapcookie() { if [ $# -eq 0 ]; then curl -s "http://127.0.0.1:$MAP_PORT/"; else curl -s -H "Cookie: $1" "http://127.0.0.1:$MAP_PORT/"; fi; }
 chk "map: tanpa Cookie" "$(mapcookie)" "[]"
-chk "map: tanpa gate_s" "$(mapcookie "a=1; b=2")" "[a=1; b=2]"
-chk "map: hanya gate_s" "$(mapcookie "gate_s=X")" "[]"
-chk "map: awal" "$(mapcookie "gate_s=X; a=1; b=2")" "[a=1; b=2]"
-chk "map: tengah" "$(mapcookie "a=1; gate_s=X; b=2")" "[a=1; b=2]"
-chk "map: akhir" "$(mapcookie "a=1; b=2; gate_s=X")" "[a=1; b=2]"
-chk "map: tanpa spasi" "$(mapcookie "a=1;gate_s=X;b=2")" "[a=1;b=2]"
-chk "map: spasi sebelum =" "$(mapcookie "a=1; gate_s =X; b=2")" "[a=1; b=2]"
-chk "map: spasi sebelum =, awal" "$(mapcookie "gate_s =X; a=1")" "[a=1]"
-chk "map: spasi sebelum =, akhir" "$(mapcookie "a=1; gate_s  =X")" "[a=1]"
-chk "map: spasi sebelum =, hanya gate_s" "$(mapcookie "gate_s =X")" "[]"
-chk "map: tab di depan, hanya gate_s" "$(mapcookie "$(printf '\tgate_s=X')")" "[]"
-chk "map: tab di depan, awal" "$(mapcookie "$(printf '\tgate_s=X; a=1')")" "[a=1]"
-chk "map: tab sebelum =" "$(mapcookie "$(printf 'a=1; gate_s\t=X; b=2')")" "[a=1; b=2]"
-chk "map: nama mirip" "$(mapcookie "mygate_s=1; gate_s_x=2; a=3")" "[mygate_s=1; gate_s_x=2; a=3]"
-chk "map: nama mirip 2" "$(mapcookie "my_gate_s=1; xgate_s=2; gate_s=X; a=3")" "[my_gate_s=1; xgate_s=2; a=3]"
-chk "map: nama mirip + gate_s awal" "$(mapcookie "gate_s=X; xgate_s=2")" "[xgate_s=2]"
-chk "map: nama mirip + gate_s akhir" "$(mapcookie "my_gate_s=1; gate_s=X")" "[my_gate_s=1]"
+chk "map: tanpa __Host-gate_s" "$(mapcookie "a=1; b=2")" "[a=1; b=2]"
+chk "map: hanya __Host-gate_s" "$(mapcookie "__Host-gate_s=X")" "[]"
+chk "map: awal" "$(mapcookie "__Host-gate_s=X; a=1; b=2")" "[a=1; b=2]"
+chk "map: tengah" "$(mapcookie "a=1; __Host-gate_s=X; b=2")" "[a=1; b=2]"
+chk "map: akhir" "$(mapcookie "a=1; b=2; __Host-gate_s=X")" "[a=1; b=2]"
+chk "map: tanpa spasi" "$(mapcookie "a=1;__Host-gate_s=X;b=2")" "[a=1;b=2]"
+chk "map: spasi sebelum =" "$(mapcookie "a=1; __Host-gate_s =X; b=2")" "[a=1; b=2]"
+chk "map: spasi sebelum =, awal" "$(mapcookie "__Host-gate_s =X; a=1")" "[a=1]"
+chk "map: spasi sebelum =, akhir" "$(mapcookie "a=1; __Host-gate_s  =X")" "[a=1]"
+chk "map: spasi sebelum =, hanya __Host-gate_s" "$(mapcookie "__Host-gate_s =X")" "[]"
+chk "map: tab di depan, hanya __Host-gate_s" "$(mapcookie "$(printf '\t__Host-gate_s=X')")" "[]"
+chk "map: tab di depan, awal" "$(mapcookie "$(printf '\t__Host-gate_s=X; a=1')")" "[a=1]"
+chk "map: tab sebelum =" "$(mapcookie "$(printf 'a=1; __Host-gate_s\t=X; b=2')")" "[a=1; b=2]"
+chk "map: nama mirip" "$(mapcookie "my__Host-gate_s=1; __Host-gate_s_x=2; a=3")" "[my__Host-gate_s=1; __Host-gate_s_x=2; a=3]"
+chk "map: nama mirip 2" "$(mapcookie "my___Host-gate_s=1; x__Host-gate_s=2; __Host-gate_s=X; a=3")" "[my___Host-gate_s=1; x__Host-gate_s=2; a=3]"
+chk "map: nama mirip + __Host-gate_s awal" "$(mapcookie "__Host-gate_s=X; x__Host-gate_s=2")" "[x__Host-gate_s=2]"
+chk "map: nama mirip + __Host-gate_s akhir" "$(mapcookie "my___Host-gate_s=1; __Host-gate_s=X")" "[my___Host-gate_s=1]"
+# Nama cookie lama (`gate_s`, sebelum putaran 9) bukan cookie akses lagi: tidak dibuang map, dan sesinya tak
+# berlaku walau nilainya sid yang sah.
+chk "map: nama lama tak dibuang" "$(mapcookie "gate_s=X; a=1")" "[gate_s=X; a=1]"
+C=$(code -H "Host: $DEVH" -H "Cookie: gate_s=${ACCESS#*=}" "$U/"); [ "$C" = 401 ] || fail "cookie nama lama harus 401, dapat $C"
 
 # (e) upload 2 MB ke app dev tidak ditolak nginx dengan 413.
 head -c 2097152 /dev/zero > "$T/body.bin"

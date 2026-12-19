@@ -646,3 +646,27 @@ func TestOpenMigratesLinksWithoutProjectName(t *testing.T) {
 		st.Close()
 	}
 }
+
+// Putaran 20, V3: dua proses membuka database lama bersamaan -> yang kalah balapan melihat "duplicate column name";
+// itu sukses, bukan galat Open.
+func TestAddLinkProjectNameDuplicateColumnIsSuccess(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	// Skema baru sudah punya kolomnya: ALTER kedua menghasilkan "duplicate column name".
+	if err := addLinkProjectName(st.db); err != nil {
+		t.Fatalf("duplicate column name harus dianggap sukses: %v", err)
+	}
+	if err := migrateLinkProjectName(st.db); err != nil {
+		t.Fatal(err)
+	}
+	// Galat lain tetap dilaporkan (tabel tidak ada).
+	if _, err := st.db.Exec(`DROP TABLE links`); err != nil {
+		t.Fatal(err)
+	}
+	if err := addLinkProjectName(st.db); err == nil {
+		t.Fatal("galat selain duplicate column harus dikembalikan")
+	}
+}

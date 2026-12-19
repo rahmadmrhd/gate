@@ -641,3 +641,31 @@ const e401 = new Error('tidak login'); e401.status = 401;
 `
 	runNode(t, js)
 }
+
+// Putaran 20, V1: respons /api/open yang tiba sesudah sesi berganti menutup tab dan tidak membuka url sesi lama.
+func TestUIOpenProjectAfterSessionChangeClosesTab(t *testing.T) {
+	src := appJS(t)
+	i := strings.Index(src, "async function openProject")
+	if i < 0 || !strings.Contains(src[i:min(len(src), i+900)], "finishOpen(alive, w, url)") {
+		t.Fatal("openProject harus memakai finishOpen(alive, w, url)")
+	}
+	js := block(t, src, "msg-logic") + block(t, src, "share-logic") + block(t, src, "session-logic") + `
+const assert = require('assert');
+const els = { msg: { textContent: '' }, app: { hidden: false }, 'share-dialog': { open: false }, 'custom-dialog': { open: false } };
+const $ = (id) => els[id];
+function abandonRefreshes() {}
+function showLogin() { dropPendingUi(); }
+const tab = () => ({ location: null, closed: 0, close() { this.closed++; } });
+// Sesi sama: tab diarahkan ke url.
+let alive = guardEpoch(); let w = tab();
+finishOpen(alive, w, 'https://x/?t=1'); assert.strictEqual(w.location, 'https://x/?t=1'); assert.strictEqual(w.closed, 0);
+// Sesi berganti selama menunggu: tab ditutup, url tidak dibuka, tak ada pesan.
+alive = guardEpoch(); w = tab(); showLogin(); setMsg('');
+finishOpen(alive, w, 'https://x/?t=2'); assert.strictEqual(w.location, null); assert.strictEqual(w.closed, 1);
+assert.strictEqual(els.msg.textContent, '');
+finishOpen(alive, null, 'https://x/?t=3'); assert.strictEqual(els.msg.textContent, '', 'tanpa tab dan sesi lama: diam');
+// Popup diblokir (w null) di sesi yang sama: pesan.
+alive = guardEpoch(); finishOpen(alive, null, 'https://x/?t=4'); assert.strictEqual(els.msg.textContent, 'Popup diblokir browser.');
+`
+	runNode(t, js)
+}

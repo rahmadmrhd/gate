@@ -406,6 +406,9 @@ func (g *gate) revokeAll(w http.ResponseWriter, r *http.Request, _ string) {
 // link server lain di port yang sama tidak salah tercatat), (2) project yang folder-nya memuat cwd listener itu.
 // Kosong bila tak diketahui (mis. server manual di luar folder project); link tetap sah dan tetap dikenali lewat cwd.
 func (g *gate) projectNameFor(ctx context.Context, port int) string {
+	if !g.cfg.PortAllowed(port) { // ditolak service juga: jangan memicu ss/projects.Scan untuk port yang tak mungkin
+		return ""
+	}
 	ls, err := g.scan(ctx)
 	if err != nil {
 		return ""

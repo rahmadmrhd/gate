@@ -68,6 +68,13 @@ function lateShare(alive, seq, refreshFn) {
   refreshFn();
 }
 
+// Respons /api/open tiba: tab `w` (dibuka saat klik) diarahkan ke url. Bila sesi sudah berganti selama menunggu
+// (alive() false), tab ditutup dan url (milik sesi lama) tidak dibuka.
+function finishOpen(alive, w, url) {
+  if (!alive()) { if (w) w.close(); return; }
+  if (w) w.location = url; else setMsg('Popup diblokir browser.');
+}
+
 // Galat endpoint yang meminta password ulang (custom command): 401 = sesi habis (checkPassword membalas 403 untuk
 // password salah) -> layar login dan tak ada pesan; selain itu pesannya untuk #custom-msg.
 // alive = guardEpoch() dari awal aksi: bila sesi sudah berganti, galat lama diabaikan (null, tanpa showLogin).
@@ -389,7 +396,7 @@ async function openProject(port) {
   if (w) w.opener = null;
   try {
     const { url } = await api('POST', '/api/open', { port });
-    if (w) w.location = url; else if (alive()) setMsg('Popup diblokir browser.');
+    finishOpen(alive, w, url);
   } catch (e) {
     if (w) w.close();
     actionError(e, alive);

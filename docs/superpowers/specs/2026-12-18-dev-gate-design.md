@@ -729,6 +729,11 @@ project kini tercabut lewat nama project yang tercatat di link; yang tetap tak t
 baris manual TIDAK selalu ada: ia hanya tampil selama ada listener, jadi tak ada saat server berhenti): (a) link `share`:
 tombol **Cabut** per link di daftar "Link aktif" (selalu tampil, juga saat server berhenti); (b) link `owner` (tak ada di
 daftar): tunggu server listen lagi lalu pakai baris manual port itu, tunggu kedaluwarsa 24 jam, atau `gate revoke-all`.
+Batasan lain (putaran 20, V7; diketahui, perilaku tidak diubah): nama folder BUKAN identitas tetap. (a) Folder project
+diganti namanya: link ber-nama lama (`project_name` = nama lama) dan cwd lama tak lagi cocok dengan folder mana pun, jadi
+tak tercabut dari baris project mana pun; cabut lewat daftar "Link aktif" (share) atau `gate revoke-all`. (b) Folder BARU
+dengan nama yang sama dengan project lama: baris project barunya mencocokkan `project_name` link lama di port yang sama
+dan mencabutnya (cabut berlebih yang sempit: hanya port yang dicabut dan hanya link ber-nama itu).
 Butir spek "Cabut semua akses tepat sasaran" (putaran 2 butir 1) sudah diubah. Tes: `TestRevokeAllByProjectOnlyTouchesThatProjectsLinks`
 (dua project, link A tidak tercabut saat cabut dari B; subfolder; nama mirip; tanpa link; 404; per port),
 `TestRevokeByPortAndProject`, `TestUIRevokeAllSendsProjectOnlyFromProjectRows` (tes symlink service dipindah di putaran 18, R6).
@@ -807,7 +812,7 @@ tetap me-refresh agar link baru muncul.
 
 **S5a (koreksi spek, 2026-12-19; disetujui pemilik produk lewat perintah memperbaiki semua temuan sesuai spek).** Catatan Q3
 putaran 17 yang menyebut 401 di dialog custom "bisa berarti password salah" KELIRU: `checkPassword` membalas 403 untuk password
-salah. Niat spek tetap: sesi habis menutup dialog dan membuka layar login. Kini `customSubmit` memakai `customErrorMsg(e)`:
+salah. Niat spek tetap: sesi habis menutup dialog dan membuka layar login. Kini `customSubmit` memakai `customErrorMsg(e, alive)` (galat dari sesi yang sudah berganti diabaikan, putaran 19):
 401 -> `showLogin()` (tanpa pesan), selain itu (termasuk 403) pesan di `#custom-msg`. Tes: `TestUICustomSubmitTreatsOnly401AsSessionExpiry`,
 `TestUISessionExpiryDropsPendingUi`.
 
@@ -835,6 +840,24 @@ daftar "Link aktif"; owner lewat baris manual saat server listen lagi, kedaluwar
 `TestUIStale401DoesNotCloseNewSession` (enam mutasi terbunuh).
 
 **T5** Kolom `links.project_name` ditambahkan ke "Model data". **T6** Komentar tes folder tak lagi menyebut "port yang dilewati".
+
+### Putaran perbaikan 20 (2026-12-19, review Fable atas putaran 18-19, semua Minor)
+
+**V1** `openProject`: respons `/api/open` yang tiba sesudah sesi berganti menutup tab yang dibuka saat klik dan tidak
+membuka url sesi lama (`finishOpen`, tes `TestUIOpenProjectAfterSessionChangeClosesTab`).
+**V2** `projectNameFor` menolak dulu port di luar rentang atau yang diblokir (`cfg.PortAllowed`) sebelum memindai, jadi
+port ditolak tak memicu `ss` atau `projects.Scan` (`TestCreateLinkRejectedPortDoesNotScan`). Satu snapshot untuk nama DAN
+probe service TIDAK dikerjakan (probe milik `links.Service`, suntikan terpisah). Batasan dua arah yang diketahui: antara
+scan nama (`projectNameFor`) dan scan probe, project A bisa berhenti dan B mulai di port yang sama. Akibatnya: link
+`project` (cwd) milik B tetapi `project_name` milik A (atau kosong). Jendela hanya milidetik; dampaknya pencabutan dari
+baris A ikut mencabut link B itu (cabut berlebih sempit) atau baris B tak mengenalinya lewat nama (tetap dikenali lewat cwd).
+**V3** `migrateLinkProjectName`: galat `duplicate column name` (dua proses `Open` bersamaan) dianggap sukses
+(`addLinkProjectName`, tes `TestAddLinkProjectNameDuplicateColumnIsSuccess`).
+**V4** Checklist: klaim `project_name` kosong untuk proses B hanya berlaku bila cwd B di LUAR folder project; bila cwd B di
+folder project C, namanya C.
+**V5** Komentar `folders.go` tak lagi menyebut `inUse`. **V6** Catatan S5a memakai `customErrorMsg(e, alive)`.
+**V7** (hanya dokumen; pemilik menyetujui pengerjaan temuan sesuai spek) batasan nama folder bukan identitas tetap
+ditambahkan ke K4 (di atas) dan ke checklist.
 
 ### Keamanan (poin yang wajib dipenuhi)
 

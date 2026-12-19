@@ -744,3 +744,24 @@ func TestProjectNameFromListenerOwnerNotStatusPort(t *testing.T) {
 		t.Fatalf("baris A tidak boleh mencabut link B: %d %s", w.Code, w.Body)
 	}
 }
+
+// Putaran 20, V2: port yang ditolak (di luar rentang atau diblokir) tidak memicu scan listener untuk nama project.
+func TestCreateLinkRejectedPortDoesNotScan(t *testing.T) {
+	e := newGate(t)
+	c := e.login(t)
+	scans := 0
+	e.h = Gate(e.cfg, e.auth, e.svc, func(context.Context) ([]discover.Listener, error) { scans++; return e.scan, nil }, e.run, e.st)
+	for _, port := range []string{"80", "5432", "70000"} {
+		for _, path := range []string{"/api/links", "/api/open"} {
+			if w := e.json("POST", path, `{"port":`+port+`}`, c); w.Code != 400 {
+				t.Fatalf("%s %s: %d %s", path, port, w.Code, w.Body)
+			}
+		}
+	}
+	if scans != 0 {
+		t.Fatalf("port ditolak memicu %d scan", scans)
+	}
+	if w := e.json("POST", "/api/links", `{"port":3000}`, c); w.Code != 200 || scans != 1 {
+		t.Fatalf("port sah: %d scans=%d", w.Code, scans)
+	}
+}

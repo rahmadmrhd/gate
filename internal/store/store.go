@@ -145,7 +145,16 @@ func migrateLinkProjectName(db *sql.DB) error {
 	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('links') WHERE name = 'project_name'`).Scan(&n); err != nil || n > 0 {
 		return err
 	}
+	return addLinkProjectName(db)
+}
+
+// addLinkProjectName menjalankan ALTER-nya. "duplicate column name" = sukses: proses lain yang membuka database yang
+// sama bersamaan sudah menambahkannya di antara pemeriksaan dan ALTER (hasil akhirnya sama).
+func addLinkProjectName(db *sql.DB) error {
 	_, err := db.Exec(`ALTER TABLE links ADD COLUMN project_name TEXT NOT NULL DEFAULT ''`)
+	if err != nil && strings.Contains(err.Error(), "duplicate column name") {
+		return nil
+	}
 	return err
 }
 

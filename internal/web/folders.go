@@ -133,7 +133,7 @@ func (g *gate) folders(w http.ResponseWriter, r *http.Request, _ string) {
 			writeErr(w, http.StatusInternalServerError, "gagal membaca folder project")
 			return
 		}
-		all := g.runner.StatusAllWith(ls, scanErr) // snapshot listener yang sama dengan inUse dan baris manual
+		all := g.runner.StatusAllWith(ls, scanErr) // snapshot listener yang sama dengan baris manual
 		for _, p := range ps {
 			st, known := all[p.Name]
 			if !known { // runner tak mengenal project ini: berarti stopped

@@ -238,7 +238,8 @@ Tugasnya:
     context request; log punya batas baris dan byte.
   - Port tetap tersimpan yang ternyata tidak sah (masuk blocklist/di luar rentang) diganti port baru
     (juga bila sedang dipakai proses lain, putaran 9) dan dicatat lewat `slog.Warn`; konflik port antar project ditandai `store.ErrPortTaken`.
-  - `Status.CommandID` dan `StatusAll` (satu kali scan `ss`) dipakai `/api/folders`; Restart tanpa
+  - `Status.CommandID` dan `StatusAllWith` (satu kali scan `ss` per request, hasilnya dibagi dengan baris manual dan
+    port yang dilewati; putaran 13-14) dipakai `/api/folders`; Restart tanpa
     `commandId` memakai perintah terakhir (tetap divalidasi).
   - Sesi kedaluwarsa dibersihkan berkala (`PurgeExpired`, tiap jam) dan satu link maksimal 20 sesi (penukaran dengan cookie sah milik link yang sama memakai ulang sesi, putaran 9).
   - Langkah TOTP terakhir disimpan lewat `StepStore` supaya anti-replay bertahan setelah restart.
@@ -304,7 +305,8 @@ Tugasnya:
    base64url) DAN hash-nya ada di tabel `links` (apa pun statusnya: aktif, dicabut, kedaluwarsa,
    terpakai). Selain itu diteruskan apa adanya ke app (tanpa dipaksa ke `@exchange` dan tanpa redirect).
    Bila ada beberapa `t`, yang dipilih untuk ditukar adalah `t` pertama yang token Gate; semua `t` dibuang
-   dari URL tujuan redirect.
+   dari URL tujuan redirect. (Putaran 13: nama dan nilai di-percent-decode dulu, jadi `%74=` dan nilai ber-escape
+   juga dikenali; bentuk yang tetap tidak dikenali dicatat di "Putaran perbaikan 14".)
 9. **Langkah TOTP tersimpan yang tidak masuk akal diabaikan.** Saat dimuat dari store, nilai lebih dari
    langkah sekarang + 1 diabaikan (dianggap -1, `slog.Warn`) supaya lompatan jam VPS tidak mengunci
    pemilik. Catatan pemulihan ada di `docs/INSTALL.md`.
@@ -478,7 +480,8 @@ Tugasnya:
 
 1. **Batas waktu request UI (M1).** Bila GET poll menggantung, refresh kedua mendapat promise yang sama sehingga
    pesan "Cabut semua akses" bisa tertimpa. `api()` kini memakai `AbortSignal.timeout(8 detik)`
-   (`API_TIMEOUT_MS`; galat yang tampil: "server tidak menjawab (batas waktu 8 detik)"), jadi promise lama pasti
+   (`API_TIMEOUT_MS`; DIREVISI putaran 13: batas ini hanya untuk GET dan endpoint cepat, Stop 15 dtk dan Restart 30 dtk;
+   galat yang tampil menyebut batas yang dipakai, mis. "server tidak menjawab (batas waktu 8 detik)"), jadi promise lama pasti
    selesai dan refresh berikutnya benar-benar baru. `REFRESH_WAIT_MS` = `API_TIMEOUT_MS` + 2 detik (lebih besar
    dari batas request, supaya promise yang ditunggu pasti sudah selesai). Kalimat putaran 7 butir 3
    dikoreksi: menunggu refresh dibatasi, dan batas itu bergantung pada batas waktu request ini.
@@ -493,7 +496,7 @@ Tugasnya:
    bukan direktori punya pesan sendiri ("bukan folder").
 5. **Jeda DB dipasang sebelum menulis (M5).** `retryUntil` diisi di bawah kunci yang sama dengan pemeriksaan,
    SEBELUM `AddListenPort`; hanya batch yang sukses seluruhnya menghapusnya. Poll bersamaan (mis. `Status` dan
-   `StatusAll` dari dua request) tidak ikut mencoba. Tes: `TestConcurrentPollsDuringDBFailureWriteOnce`.
+   `StatusAllWith` dari dua request; saat itu masih `StatusAll`) tidak ikut mencoba. Tes: `TestConcurrentPollsDuringDBFailureWriteOnce`.
 6. **Tes Start gagal diperluas (M6).** `TestFailedStartKeepsDetachedWriterAlive` kini mencakup path absolut tak
    ada, nama tanpa slash tak ada di PATH, path relatif berslash tak ada, folder hilang, dan folder yang berupa
    berkas; penulis lepas lama tetap hidup di semua kasus. `TestStartRelativeSlashBinaryInProjectDirWorks`
@@ -619,9 +622,10 @@ Temuan review akhir (semua sesuai spek):
   keduanya. `REFRESH_WAIT_MS` tetap diturunkan dari `API_TIMEOUT_MS` (refresh hanya berisi GET). Pesan galat
   menyebut batas yang dipakai. Tes: `TestUITimeoutsExceedServerLimits`, `TestUIApiBodyTimeoutIsError`.
 - **G2 Satu snapshot listener per request.** `/api/folders` memindai SEKALI; hasilnya dipakai untuk `inUse`
-  (port yang dilewati), baris manual, dan status lewat `Runner.StatusAllWith(listeners, scanErr)` (`StatusAll`
-  tetap ada untuk pemanggil lain dan memindai sendiri). Mencegah port project yang baru jalan ikut dicabut karena
-  dua pindaian beda waktu. Tes: `TestFoldersUsesSingleListenerSnapshot`, `TestStatusAllWithDoesNotScan`.
+  (port yang dilewati), baris manual, dan status lewat `Runner.StatusAllWith(listeners, scanErr)`
+  (`StatusAll` lama dihapus di putaran 14; tesnya dipindah). Satu snapshot membuat respons KONSISTEN antar bagiannya
+  (status, port yang dilewati, baris manual tidak saling bertentangan); ia TIDAK mencegah proses yang baru listen
+  sesudah pindai (lihat batasan di putaran 14, M1). Tes: `TestFoldersUsesSingleListenerSnapshot`, `TestStatusAllWithDoesNotScan`.
 - **G3 `refreshFresh` tidak menunggu promise basi.** Setelah batas tunggu, refresh yang menggantung dilepas
   (`refreshing = null`) sehingga refresh berikutnya benar-benar baru; `finally` refresh lama tidak menghapus refresh
   yang lebih baru. Tes: `TestUIRefreshFreshReleasesStaleRefresh`.
@@ -629,12 +633,42 @@ Temuan review akhir (semua sesuai spek):
   sebelum dicocokkan: `%74=<token>` dan `t=<token ber-escape>` kini dikenali sebagai token Gate (dihitung, dicek,
   ditukar, dan dibuang dari `rest`/redirect), sehingga tak bisa lolos ke app dev dengan cookie sah. Escape rusak
   dibaca apa adanya (tak mungkin berbentuk token). Tes: `TestEncodedTokenParamsCannotSmuggleToApp`,
-  `TestSplitTokenDecodesNameAndValue`, plus e2e (h). Tidak dicakup: pemisah `;` dalam query (Go menolaknya;
-  parser lama mungkin memperlakukannya sebagai pemisah) dan encoding ganda; token Gate sekali pakai atau 24 jam
-  tetap hanya bocor ke app dev yang sengaja didekode ganda oleh pemakainya sendiri.
+  `TestSplitTokenDecodesNameAndValue`, plus e2e (h). Bentuk yang tidak dicakup: lihat putaran 14.
 - **G5 e2e lebih ketat.** `Path=/` harus persis (`; Path=/;` atau akhir baris, bukan `/sub`); pakai ulang sesi harus
   tanpa header `Set-Cookie` sama sekali; kasus baru `%74=<token>`, nilai ber-escape, dan token terpakai dengan
   cookie sah (semua dibersihkan 302, tidak diteruskan).
+
+### Putaran perbaikan 14 (2026-12-19, temuan review putaran 13; semua sesuai spek)
+
+- **M1 Koreksi klaim G2 dan batasan yang diketahui.** Satu snapshot hanya membuat respons konsisten; ia TIDAK
+  mencegah port project yang baru listen sesudah pindai ikut dicabut (mis. A berhenti dengan riwayat 3002, B mulai
+  listen di 3002 sesudah pindai -> A tetap `ports:[3002]`). **Batasan yang diketahui:** jendela ini pendek; dialog
+  konfirmasi menyebut port yang akan dicabut; keputusan cabut memakai data yang bisa sudah lewat beberapa detik
+  (interval poll 3 dtk + waktu pemilik membaca dialog). Dampaknya terbatas pada akses ke port yang memang baru
+  dipakai project lain dan bisa dibuat ulang. Kalimat G2 di atas sudah dikoreksi.
+- **M2 Nomor urut refresh.** `doRefresh` memberi nomor urut; hasil DAN galat refresh dengan nomor lama diabaikan bila
+  sudah ada refresh yang lebih baru (refresh yang dilepas `refreshFresh` tak lagi bisa menimpa data baru). Fungsi
+  `loadAll`/`applyRefresh`/`onRefreshError` dipisah dari DOM agar bisa diuji node.
+- **M3 Tes refresh diperketat.** `TestUIRefreshFreshReleasesStaleRefresh` kini mewajibkan `refreshing === p3` (refresh
+  #3 yang menggantung tetap menjadi refresh berjalan saat #1 yang basi selesai), hasil #1 tidak diterapkan, dan galat
+  refresh lama diabaikan. Diverifikasi dengan tiga mutasi (hapus guard `refreshing === p`, hapus pemeriksaan nomor pada
+  hasil, hapus pada galat): tes gagal pada tiap mutasi.
+- **M4 Dokumen dan komentar.** Spek (catatan implementasi, putaran 2 butir 8, putaran 8 butir 1) disesuaikan;
+  `Runner.StatusAll` dihapus karena hanya dipakai tes (tes dipindah ke `StatusAllWith`:
+  `TestStatusAllWithUsesOneSnapshot`, `TestStatusAllWithExitedNeedsNoListeners`); komentar `folders.go` ("dipakai tiga
+  kali") dibetulkan.
+- **I1 `MaxStopDuration`/`MaxRestartDuration` adalah perkiraan, bukan jaminan.** Komentar dikoreksi: nilainya kini
+  eskalasi (5+3+1 dtk) + `logSettle` (1 dtk) + margin 1 dtk = 11 dtk (Stop) dan 21 dtk (Restart); TIDAK termasuk
+  waktu menunggu `startMu` bila Start/Stop project lain berjalan. Batas UI (15 dan 30 dtk) tidak berubah dan tetap di
+  atas nilai ini (dijaga tes).
+- **Bentuk `t` yang masih lolos ke app dev (sengaja TIDAK ditambah decoding):** `%2574` (encoding ganda), `+t` dan
+  `%20t` (nama dengan spasi), `t[]` (notasi array), `a=1;t=<token>` (pemisah `;`), `t=<token>%` (escape rusak di
+  ujung), byte NUL, dan huruf fullwidth. Alasan: bentuk-bentuk ini bergantung pada parser tiap framework; mengejarnya
+  satu per satu tak pernah tuntas dan berisiko salah-tolak parameter sah. Pemegang cookie akses yang sah SUDAH
+  memegang token (mereka menukarnya) dan bisa mengirimnya ke app lewat parameter apa pun; TANPA cookie sah tidak ada
+  bentuk `t` yang memberi akses, karena `/_auth` menolak request tanpa cookie, dan token hanya berguna lewat
+  `/exchange` yang membuang SEMUA bentuk `t` yang dikenali. Pengamanan utama tetap: token di URL hanya sekali tampil dan
+  tidak dicatat di log nginx (format tanpa query).
 
 ### Keamanan (poin yang wajib dipenuhi)
 

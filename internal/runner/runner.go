@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -106,6 +107,7 @@ type proc struct {
 	goneOnce           sync.Once
 	notedMu            sync.Mutex
 	noted              map[int]time.Time // port listen sah (selain port tetap) -> kapan boleh dicatat lagi (agar tidak menulis tiap poll)
+	retryUntil         time.Time         // sebelum waktu ini jangan menulis riwayat lagi (DB gagal); TIDAK ikut di-prune, hanya dihapus saat sukses
 }
 
 func (p *proc) parentDone() bool {
@@ -270,8 +272,9 @@ func (r *Runner) PortsOf(ctx context.Context, project string) []int {
 // di riwayat terbatas (store.MaxListenPorts), bukan yang tertua. Pencatatan hanya jalan bila ada port yang
 // jatuh tempo (baru terlihat, atau sudah listenRefresh sejak dicatat); saat itu SEMUA port yang masih
 // listen dicatat ulang, jadi port utama tidak tergeser port lain yang datang-pergi. Gagal menulis ke DB
-// menunda percobaan ulang listenRetry (DB macet tidak memperlambat tiap poll) dan membatalkan sisa batch.
-// Entri `noted` port yang tidak listen pada poll ini dibuang, jadi port yang tergeser lalu kembali dicatat segera.
+// menunda semua percobaan berikutnya listenRetry (`retryUntil`, per proc; DB macet tidak memperlambat tiap
+// poll walau port keluar-masuk) dan membatalkan sisa batch. Entri `noted` port yang tidak listen pada poll
+// ini dibuang, jadi port yang tergeser lalu kembali dicatat segera; `retryUntil` sengaja tidak ikut dibuang.
 // Catatan lama tidak dihapus saat app kembali memakai port tetap, supaya link di port lama tetap bisa dicabut.
 func (r *Runner) noteListens(project string, p *proc, ports []int) {
 	now := r.now()
@@ -294,6 +297,10 @@ func (r *Runner) noteListens(project string, p *proc, ports []int) {
 		return
 	}
 	due := false
+	if now.Before(p.retryUntil) { // DB baru gagal: tunda
+		p.notedMu.Unlock()
+		return
+	}
 	for _, port := range ports {
 		if next, ok := p.noted[port]; !ok || !now.Before(next) {
 			due = true
@@ -306,7 +313,7 @@ func (r *Runner) noteListens(project string, p *proc, ports []int) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), listenStoreLimit)
 	defer cancel()
-	for i, port := range ports {
+	for _, port := range ports {
 		err := r.ports.AddListenPort(ctx, project, port)
 		p.notedMu.Lock()
 		if p.noted == nil {
@@ -314,12 +321,11 @@ func (r *Runner) noteListens(project string, p *proc, ports []int) {
 		}
 		if err == nil {
 			p.noted[port] = now.Add(listenRefresh)
+			p.retryUntil = time.Time{}
 			p.notedMu.Unlock()
 			continue
 		}
-		for _, q := range ports[i:] {
-			p.noted[q] = now.Add(listenRetry)
-		}
+		p.retryUntil = now.Add(listenRetry)
 		p.notedMu.Unlock()
 		slog.Warn("gagal mencatat port listen", "project", project, "port", port, "err", err)
 		return
@@ -416,6 +422,33 @@ func (r *Runner) Start(ctx context.Context, project, dir string, argv []string, 
 		return err
 	}
 
+	var cmd *exec.Cmd
+	command := shell
+	if shell != "" {
+		cmd = exec.Command("sh", "-c", shell)
+	} else {
+		cmd = exec.Command(argv[0], argv[1:]...)
+		command = strings.Join(argv, " ")
+	}
+	cmd.Dir = dir
+	// Periksa dulu hal yang pasti membuat start gagal (binary tak ditemukan, folder hilang), SEBELUM log lama
+	// dilepas: Start yang gagal tidak boleh memutus penulis lepas proses lama (pipa dilepas = SIGPIPE).
+	if cmd.Err != nil { // nama tanpa slash tidak ditemukan di PATH
+		return fmt.Errorf("jalankan %q: %w", command, cmd.Err)
+	}
+	if shell == "" && strings.Contains(argv[0], "/") { // exec.Command tidak memeriksa path berslash
+		bin := argv[0]
+		if !filepath.IsAbs(bin) {
+			bin = filepath.Join(dir, bin) // path relatif dihitung dari folder project (cmd.Dir)
+		}
+		if _, err := exec.LookPath(bin); err != nil {
+			return fmt.Errorf("jalankan %q: %w", command, err)
+		}
+	}
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		return fmt.Errorf("jalankan %q: folder project tidak bisa dipakai: %s", command, dir)
+	}
+
 	// Lepas penguras proses lama LEBIH DULU, sebelum proses baru lahir (proses lama pasti sudah finished di
 	// sini: kalau belum, ErrAlreadyRunning di atas). closeLog menunggu penguras selesai dan mem-flush sisa baris
 	// tanpa newline, jadi log lama tidak bercampur dengan keluaran baru; jeda menunggunya (sampai ~1,2 detik
@@ -427,15 +460,6 @@ func (r *Runner) Start(ctx context.Context, project, dir string, argv []string, 
 		old.closeLog()
 	}
 
-	var cmd *exec.Cmd
-	command := shell
-	if shell != "" {
-		cmd = exec.Command("sh", "-c", shell)
-	} else {
-		cmd = exec.Command(argv[0], argv[1:]...)
-		command = strings.Join(argv, " ")
-	}
-	cmd.Dir = dir
 	// Env duplikat: nilai terakhir menang (dedup oleh os/exec).
 	cmd.Env = append(os.Environ(), "PORT="+strconv.Itoa(port), "HOST=127.0.0.1")
 	// Pipa log milik sendiri (bukan goroutine salin os/exec): Wait tidak menunggu pipa, jadi anak

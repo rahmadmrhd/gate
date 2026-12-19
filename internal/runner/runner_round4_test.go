@@ -1,10 +1,10 @@
 package runner
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -260,9 +260,9 @@ func TestDisplacedPortRecordedAgainWhenItReturns(t *testing.T) {
 	}
 }
 
-// Putaran 6 M2: proses baru lahir SESUDAH penguras lama dilepas. Saat Stop datang 80 ms setelah Start ulang
-// dimulai (penguras lama masih ditunggu), proses baru belum ada, dan sesudah Start selesai proses yang
-// terdaftar adalah proses yang benar-benar hidup (tidak ada proses tak terlacak).
+// Putaran 6 M2 (diperbaiki di putaran 7): proses baru lahir SESUDAH penguras lama dilepas. Dicek tanpa sleep
+// tipis: begitu marker (PID proses baru) terlihat, penguras lama HARUS sudah selesai (logDone tertutup);
+// dengan closeLog sesudah cmd.Start (urutan lama) marker muncul puluhan ms sebelum penguras lama dilepas.
 func TestRestartSpawnsNewProcessAfterOldLogReleased(t *testing.T) {
 	r, _, _ := newTest(t, 4)
 	if err := r.Start(ctx(), "p", t.TempDir(), nil, `setsid sleep 30 & echo child=$!; exit 0`, ""); err != nil {
@@ -271,24 +271,102 @@ func TestRestartSpawnsNewProcessAfterOldLogReleased(t *testing.T) {
 	child := childPID(t, r, "p")
 	defer syscall.Kill(child, syscall.SIGKILL)
 	waitFor(t, "exited", func() bool { return r.Status(ctx(), "p").State == StateExited })
+	old := r.lookup("p")
 
 	marker := filepath.Join(t.TempDir(), "marker")
 	done := make(chan error, 1)
 	go func() {
-		done <- r.Start(ctx(), "p", t.TempDir(), nil, "echo $$ > "+marker+"; sleep 30", "")
+		// Tulis atomik (echo ke berkas lain lalu mv) supaya isi marker tidak pernah terbaca setengah.
+		done <- r.Start(ctx(), "p", t.TempDir(), nil, "echo $$ > "+marker+".tmp; mv "+marker+".tmp "+marker+"; sleep 30", "")
 	}()
-	time.Sleep(80 * time.Millisecond)
-	if _, err := os.Stat(marker); err == nil {
+	var pid []byte
+	waitFor(t, "isi marker", func() bool {
+		b, err := os.ReadFile(marker)
+		pid = bytes.TrimSpace(b)
+		return err == nil && len(pid) > 0
+	})
+	select {
+	case <-old.logDone:
+	default:
 		t.Fatal("proses baru sudah lahir sebelum penguras lama dilepas")
 	}
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "marker", func() bool { _, err := os.Stat(marker); return err == nil })
-	b, _ := os.ReadFile(marker)
 	st := r.Status(ctx(), "p")
-	if fmt.Sprint(st.PID) != strings.TrimSpace(string(b)) || st.State == StateExited || st.State == StateStopped {
-		t.Fatalf("proses terdaftar harus proses yang hidup: status=%+v marker=%q", st, b)
+	if fmt.Sprint(st.PID) != string(pid) || st.State == StateExited || st.State == StateStopped {
+		t.Fatalf("proses terdaftar harus proses yang hidup: status=%+v marker=%q", st, pid)
+	}
+}
+
+// Putaran 7: Start yang pasti gagal (binary tak ada, folder hilang) TIDAK boleh memutus penulis lepas proses
+// lama: pipa log lama tetap terbuka dan lognya tetap mengalir.
+func TestFailedStartKeepsDetachedWriterAlive(t *testing.T) {
+	r, _, _ := newTest(t, 4)
+	if err := r.Start(ctx(), "p", t.TempDir(), nil,
+		`setsid sh -c 'while true; do echo tick; sleep 0.05; done' & echo child=$!; exit 0`, ""); err != nil {
+		t.Fatal(err)
+	}
+	child := childPID(t, r, "p")
+	defer syscall.Kill(child, syscall.SIGKILL)
+	waitFor(t, "exited", func() bool { return r.Status(ctx(), "p").State == StateExited })
+	ticks := func() int {
+		n := 0
+		for _, l := range r.Log("p") {
+			if l == "tick" {
+				n++
+			}
+		}
+		return n
+	}
+	for name, start := range map[string]func() error{
+		"binary tak ada": func() error { return r.Start(ctx(), "p", t.TempDir(), []string{"/tidak/ada/binary-ini"}, "", "") },
+		"folder hilang":  func() error { return r.Start(ctx(), "p", "/tidak/ada/folder-ini", nil, "echo x", "") },
+	} {
+		if err := start(); err == nil {
+			t.Fatalf("%s: Start harus gagal", name)
+		}
+		before := ticks()
+		waitFor(t, name+": log penulis lepas masih mengalir", func() bool { return ticks() > before })
+		if !alive(child) {
+			t.Fatalf("%s: penulis lepas mati karena Start yang gagal", name)
+		}
+	}
+}
+
+// Putaran 7: DB macet + port keluar-masuk -> paling banyak satu percobaan tulis per listenRetry (jeda tidak
+// ikut terhapus oleh prune entri port yang tidak listen).
+func TestListenRetryNotResetByPortFlapping(t *testing.T) {
+	r, fs, fp := newTest(t, 4)
+	clock := time.Now()
+	r.now = func() time.Time { return clock }
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30", ""); err != nil {
+		t.Fatal(err)
+	}
+	pid := r.Status(ctx(), "p").PID
+	other := tMin + 95
+	fp.mu.Lock()
+	fp.listenErr = fmt.Errorf("db macet")
+	fp.mu.Unlock()
+	for i := 0; i < 5; i++ {
+		fs.set(discover.Listener{Port: other, Addr: "127.0.0.1", PID: pid})
+		r.Status(ctx(), "p")
+		fs.set() // port keluar: prune entri
+		r.Status(ctx(), "p")
+		clock = clock.Add(time.Second)
+	}
+	fp.mu.Lock()
+	calls := fp.addCalls
+	fp.listenErr = nil
+	fp.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("5 detik flapping dengan DB macet: %d percobaan tulis, mau 1", calls)
+	}
+	clock = clock.Add(listenRetry)
+	fs.set(discover.Listener{Port: other, Addr: "127.0.0.1", PID: pid})
+	r.Status(ctx(), "p")
+	if got := fmt.Sprint(fp.listen["p"]); got != fmt.Sprint([]int{other}) {
+		t.Fatalf("setelah jeda dan DB pulih port harus tercatat: %s", got)
 	}
 }
 

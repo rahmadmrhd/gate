@@ -4,6 +4,7 @@
 const $ = (id) => document.getElementById(id);
 const POLL_MS = 3000;
 const MAX_LOG_LINES = 1000;
+const REFRESH_WAIT_MS = 5000; // batas menunggu refresh setelah "Cabut semua akses"
 
 function setMsg(text) { $('msg').textContent = text || ''; }
 
@@ -48,11 +49,14 @@ function showLogin() {
 // ---- daftar folder ----
 let folders = [];
 const chosen = {}; // nama folder -> id perintah yang dipilih (bertahan antar refresh)
-let refreshing = false;
+let refreshing = null; // promise refresh yang sedang jalan (dipakai ulang oleh pemanggil lain)
 
-async function refresh() {
-  if (refreshing) return;
-  refreshing = true;
+function refresh() {
+  if (!refreshing) refreshing = doRefresh().finally(() => { refreshing = null; });
+  return refreshing;
+}
+
+async function doRefresh() {
   try {
     const [list, links] = await Promise.all([api('GET', '/api/folders'), api('GET', '/api/links')]);
     folders = list;
@@ -63,8 +67,6 @@ async function refresh() {
     if ($('custom-dialog').open) renderCustomList();
   } catch (e) {
     if (e.status === 401) showLogin(); else setMsg(e.message);
-  } finally {
-    refreshing = false;
   }
 }
 
@@ -216,13 +218,17 @@ async function revokeAll(ports) {
   const okPorts = ports.filter((_, i) => res[i].status === 'fulfilled');
   const failed = ports.map((port, i) => ({ port, r: res[i] })).filter((x) => x.r.status === 'rejected');
   if (failed.some((x) => x.r.reason && x.r.reason.status === 401)) { showLogin(); return; }
-  await refresh(); // dulu refresh, baru pesan: supaya pesan tidak tertimpa
-  if (failed.length) {
-    setMsg('Gagal mencabut port ' + failed.map((x) => x.port + ' (' + ((x.r.reason && x.r.reason.message) || 'galat') + ')').join(', ') +
-      (okPorts.length ? '; berhasil: ' + okPorts.join(', ') : '') + '.');
-  } else {
-    setMsg('Akses ke port ' + okPorts.join(', ') + ' dicabut.');
-  }
+  const msg = failed.length
+    ? 'Gagal mencabut port ' + failed.map((x) => x.port + ' (' + ((x.r.reason && x.r.reason.message) || 'galat') + ')').join(', ') +
+      (okPorts.length ? '; berhasil: ' + okPorts.join(', ') : '') + '.'
+    : 'Akses ke port ' + okPorts.join(', ') + ' dicabut.';
+  setMsg(msg); // tampil segera (tidak menunggu refresh yang bisa menggantung)
+  // Refresh yang sedang jalan bisa menimpa pesan dengan galat poll atau memuat data sebelum pencabutan:
+  // tunggu yang berjalan (dengan batas waktu), refresh sekali lagi, lalu tulis ulang pesannya.
+  const within = (p) => Promise.race([p, new Promise((resolve) => setTimeout(resolve, REFRESH_WAIT_MS))]);
+  await within(refresh());
+  await within(refresh());
+  setMsg(msg);
 }
 
 // ---- dialog bagikan ----

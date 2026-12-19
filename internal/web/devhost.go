@@ -215,15 +215,17 @@ func splitToken(rawQuery string, isGate func(string) bool) (tok, rest string) {
 	return tok, strings.Join(keep, "&")
 }
 
-// dupAccessCookie: header Cookie mentah memuat lebih dari satu cookie bernama access cookie. Browser bisa
-// mengirim dua (mis. cookie dengan Domain induk ditanam situs saudara); r.Cookie hanya melihat yang pertama,
-// jadi kasus ini ditolak daripada menebak yang mana yang dimaksud.
+// dupAccessCookie: header Cookie mentah memuat lebih dari satu cookie bernama access cookie. r.Cookie hanya
+// melihat yang pertama, jadi kasus ini ditolak daripada menebak yang mana yang dimaksud. Pemeriksaan ini lapis
+// tambahan: dengan awalan __Host- browser menolak cookie ber-Domain induk, jadi dua cookie hanya datang dari
+// klien non-browser (curl) atau konfigurasi `access_cookie` tanpa awalan itu.
 func (h *devHost) dupAccessCookie(r *http.Request) bool {
 	n := 0
 	for _, line := range r.Header.Values("Cookie") {
 		for _, part := range strings.Split(line, ";") {
-			// Nama di-trim: `gate_s =x` dibaca server sebagai gate_s juga (net/http membuang spasi di nama).
-			if name, _, _ := strings.Cut(part, "="); strings.TrimSpace(name) == h.cfg.AccessCookie {
+			// Nama di-trim spasi/tab saja: `gate_s =x` dibaca server sebagai gate_s juga. TrimSpace tidak dipakai
+			// karena ikut membuang spasi Unicode (U+2000, U+00A0, U+0085) yang tidak dibuang net/http.
+			if name, _, _ := strings.Cut(part, "="); strings.Trim(name, " \t") == h.cfg.AccessCookie {
 				n++
 			}
 		}

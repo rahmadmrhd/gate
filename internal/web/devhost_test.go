@@ -383,6 +383,21 @@ func TestDuplicateAccessCookieDenied(t *testing.T) {
 	}
 }
 
+// Putaran 10, butir 3: spasi Unicode di nama bukan spasi/tab, jadi nama itu BUKAN cookie akses (tidak ganda).
+func TestDuplicateAccessCookieUnicodeSpaceNotDuplicate(t *testing.T) {
+	h, _ := newDev("gate_s")
+	for _, sp := range []string{"\u2000", "\u00a0", "\u0085"} {
+		r := httptest.NewRequest("GET", "/_auth", nil)
+		r.Header.Set("X-Forwarded-Host", testHost)
+		r.Header.Set("Cookie", "gate_s="+goodSID+"; gate_s"+sp+"=lain")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code != 204 {
+			t.Fatalf("spasi %q: nama beda tak boleh dihitung ganda: %d", sp, w.Code)
+		}
+	}
+}
+
 // Putaran perbaikan 3, butir 3: nama cookie dengan spasi sebelum `=` tetap dihitung sebagai cookie akses.
 func TestDuplicateAccessCookieWithSpaceBeforeEquals(t *testing.T) {
 	h, _ := newDev("gate_s")

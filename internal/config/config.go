@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"os"
 	"regexp"
@@ -104,6 +105,10 @@ func Load(path string) (Config, error) {
 	}
 	if c.AccessCookie == "" {
 		c.AccessCookie = "__Host-gate_s" // awalan __Host-: browser mewajibkan Secure, Path=/, tanpa Domain
+	}
+	if c.AccessCookie == "gate_s" {
+		// Tetap diterima supaya instalasi lama tidak putus, tetapi tanpa jaminan awalan __Host-.
+		slog.Warn("access_cookie memakai nama lama \"gate_s\" tanpa awalan __Host-; hapus access_cookie dari config agar memakai __Host-gate_s (lihat docs/INSTALL.md, bagian upgrade)")
 	}
 	for name, v := range map[string]string{"owner_cookie": c.OwnerCookie, "access_cookie": c.AccessCookie} {
 		if !validCookieName(v) {

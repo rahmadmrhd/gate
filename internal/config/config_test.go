@@ -1,7 +1,9 @@
 package config
 
 import (
+	"bytes"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -250,5 +252,30 @@ func TestLoadValidatesCookieNames(t *testing.T) {
 func TestExampleConfigPlaceholdersRejected(t *testing.T) {
 	if _, err := Load("../../config.example.json"); err == nil {
 		t.Fatal("config.example.json dengan placeholder harus ditolak Load")
+	}
+}
+
+// Putaran 10, butir 2: access_cookie "gate_s" (nama lama) tetap diterima tetapi memicu peringatan startup.
+func TestLoadWarnsOnLegacyAccessCookieName(t *testing.T) {
+	var buf bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, nil)))
+	t.Cleanup(func() { slog.SetDefault(old) })
+
+	c, err := Load(write(t, cfgJSON(`"access_cookie":"gate_s"`)))
+	if err != nil || c.AccessCookie != "gate_s" {
+		t.Fatalf("nama lama harus tetap diterima: %v %q", err, c.AccessCookie)
+	}
+	if !strings.Contains(buf.String(), "level=WARN") || !strings.Contains(buf.String(), "__Host-") {
+		t.Fatalf("peringatan tidak ada: %q", buf.String())
+	}
+	for _, body := range []string{cfgJSON(), cfgJSON(`"access_cookie":"__Host-gate_s"`)} {
+		buf.Reset()
+		if _, err := Load(write(t, body)); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(buf.String(), "level=WARN") {
+			t.Fatalf("tak boleh ada peringatan: %q", buf.String())
+		}
 	}
 }

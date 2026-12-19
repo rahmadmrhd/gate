@@ -486,3 +486,39 @@ func TestTokenKnownAnyStatus(t *testing.T) {
 		t.Fatal("link dicabut tetap dikenal")
 	}
 }
+
+func TestRevokeAllLinks(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx := context.Background()
+	now := time.Now()
+	mk := func(port int, h string) int64 {
+		id, err := st.InsertLink(ctx, Link{Port: port, Project: "/p", Kind: "share",
+			CreatedAt: now, ExpiresAt: now.Add(time.Hour), TokenExpiresAt: now.Add(time.Hour)}, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	a, b := mk(3000, "h1"), mk(4000, "h2")
+	for i, id := range []int64{a, b} {
+		if err := st.InsertSession(ctx, id, "s"+string(rune('1'+i)), now.Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	n, err := st.RevokeAllLinks(ctx, now)
+	if err != nil || n != 2 {
+		t.Fatalf("n=%d err=%v", n, err)
+	}
+	for _, h := range []string{"s1", "s2"} {
+		if _, err := st.LinkBySession(ctx, h, now); err == nil {
+			t.Fatalf("sesi %s harus tak berlaku", h)
+		}
+	}
+	if n, _ := st.RevokeAllLinks(ctx, now); n != 0 {
+		t.Fatalf("ulang harus 0, dapat %d", n)
+	}
+}

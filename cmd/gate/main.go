@@ -31,7 +31,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "pemakaian: gate serve|hash-password|totp-setup")
+		fmt.Fprintln(os.Stderr, "pemakaian: gate serve|revoke-all|hash-password|totp-setup")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
@@ -44,6 +44,12 @@ func main() {
 	case "totp-setup":
 		if err := totpSetup(os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, "gate totp-setup:", err)
+			os.Exit(1)
+		}
+		return
+	case "revoke-all":
+		if err := revokeAllCmd(os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "gate revoke-all:", err)
 			os.Exit(1)
 		}
 		return
@@ -105,6 +111,38 @@ func totpSetup(out io.Writer) error {
 
 // serve merangkai config, store, link, dan auth, lalu melayani satu http.Server
 // yang memilih handler berdasarkan X-Forwarded-Host.
+// revokeAllCmd: `gate revoke-all -config PATH` mencabut semua link dan sesi (dipakai saat upgrade nama cookie
+// akses). Jalankan saat gate berhenti; database SQLite dibuka hanya untuk perintah ini.
+func revokeAllCmd(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("revoke-all", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path file config JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *cfgPath == "" {
+		return errors.New("flag -config wajib diisi")
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	return revokeAll(cfg.DBPath, time.Now(), out)
+}
+
+func revokeAll(dbPath string, now time.Time, out io.Writer) error {
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	n, err := st.RevokeAllLinks(context.Background(), now)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "%d link dicabut; semua sesi akses tak berlaku lagi\n", n)
+	return nil
+}
+
 func serve(args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "path file config JSON")

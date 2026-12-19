@@ -309,6 +309,16 @@ func (s *Store) RevokeByPort(ctx context.Context, port int, now time.Time) error
 	return err
 }
 
+// RevokeAllLinks mencabut semua link (share dan owner) di semua port; sesi turunannya ikut tak valid
+// (LinkBySession mensyaratkan link belum dicabut). Mengembalikan jumlah link yang baru dicabut.
+func (s *Store) RevokeAllLinks(ctx context.Context, now time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE links SET revoked_at = ? WHERE revoked_at IS NULL`, unix(now))
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // ListActiveShare mendaftar link share yang belum dicabut dan belum kedaluwarsa, terbaru dulu.
 func (s *Store) ListActiveShare(ctx context.Context, now time.Time) ([]Link, error) {
 	rows, err := s.db.QueryContext(ctx,

@@ -348,8 +348,8 @@ func (r *Runner) listeningPorts(ctx context.Context) (map[int]bool, error) {
 }
 
 // portFor mengembalikan port tetap project. Bila belum ada, atau port tersimpan kini tidak diizinkan
-// (diblokir / di luar rentang), memilih port baru yang sah dan menyimpannya. Port tersimpan yang sedang
-// dipakai proses lain -> ErrPortInUse (tidak berpindah diam-diam). Dipanggil di bawah startMu.
+// (diblokir / di luar rentang), memilih port baru yang sah dan menyimpannya. Port tersimpan yang SAH dan sedang
+// dipakai proses lain -> ErrPortInUse (tidak berpindah diam-diam); port tersimpan yang tak sah selalu diganti. Dipanggil di bawah startMu.
 func (r *Runner) portFor(ctx context.Context, project string) (int, error) {
 	listening, err := r.listeningPorts(ctx)
 	if err != nil {

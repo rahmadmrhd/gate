@@ -4,17 +4,30 @@
 const $ = (id) => document.getElementById(id);
 const POLL_MS = 3000;
 const MAX_LOG_LINES = 1000;
-const REFRESH_WAIT_MS = 5000; // batas menunggu refresh setelah "Cabut semua akses"
+const API_TIMEOUT_MS = 8000; // batas waktu tiap request API: GET yang menggantung akhirnya selesai (galat), bukan selamanya
+const REFRESH_WAIT_MS = API_TIMEOUT_MS + 2000; // batas menunggu refresh yang sedang jalan; > API_TIMEOUT_MS jadi promise lama pasti selesai
 
 function setMsg(text) { $('msg').textContent = text || ''; }
 
+// Penanda aksi pemilik terakhir: aksi yang menulis ulang pesannya sesudah menunggu (revokeAll) tidak boleh
+// menimpa pesan aksi yang lebih baru. Setiap aksi memulai dengan startAction() (menghapus pesan lama).
+let actionSeq = 0;
+function startAction() { setMsg(''); return ++actionSeq; }
+
 async function api(method, path, body) {
-  const res = await fetch(path, {
-    method,
-    headers: { 'Content-Type': 'application/json' },
-    body: body === undefined ? undefined : JSON.stringify(body),
-    credentials: 'same-origin',
-  });
+  let res;
+  try {
+    res = await fetch(path, {
+      method,
+      headers: { 'Content-Type': 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      credentials: 'same-origin',
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
+    });
+  } catch (e) {
+    if (e && e.name === 'TimeoutError') throw new Error('server tidak menjawab (batas waktu ' + API_TIMEOUT_MS / 1000 + ' detik)');
+    throw e;
+  }
   let data = null;
   try { data = await res.json(); } catch (_) { /* tanpa body */ }
   if (!res.ok) {
@@ -54,6 +67,17 @@ let refreshing = null; // promise refresh yang sedang jalan (dipakai ulang oleh 
 function refresh() {
   if (!refreshing) refreshing = doRefresh().finally(() => { refreshing = null; });
   return refreshing;
+}
+
+const within = (p) => Promise.race([p, new Promise((resolve) => setTimeout(resolve, REFRESH_WAIT_MS))]);
+
+// Muat data yang pasti diambil SESUDAH pemanggil mengubah sesuatu: tunggu refresh yang sedang jalan (data-nya
+// bisa lebih lama dari perubahan), lalu refresh baru. Tanpa refresh yang sedang jalan hanya satu refresh.
+// Tidak pernah menolak (refresh menangkap galatnya) dan tidak menunggu lebih dari REFRESH_WAIT_MS per langkah.
+async function refreshFresh() {
+  const cur = refreshing;
+  if (cur) await within(cur);
+  await within(refresh());
 }
 
 async function doRefresh() {
@@ -164,14 +188,14 @@ function folderRow(f) {
 }
 
 async function folderAction(name, action, body) {
-  setMsg('');
+  startAction();
   try {
     await api('POST', '/api/folders/' + encodeURIComponent(name) + '/' + action, body);
   } catch (e) {
     if (e.status === 401) { showLogin(); return; }
     setMsg(e.message);
   }
-  refresh();
+  refreshFresh();
 }
 
 // ---- link aktif ----
@@ -192,7 +216,7 @@ function renderLinks(list) {
 }
 
 async function openProject(port) {
-  setMsg('');
+  startAction();
   // Tab dibuka dulu (saat klik) supaya tidak diblokir popup blocker.
   const w = window.open('', '_blank');
   if (w) w.opener = null;
@@ -206,13 +230,13 @@ async function openProject(port) {
 }
 
 async function revokeLink(id) {
-  setMsg('');
-  try { await api('DELETE', '/api/links/' + id); await refresh(); } catch (e) { setMsg(e.message); }
+  startAction();
+  try { await api('DELETE', '/api/links/' + id); await refreshFresh(); } catch (e) { setMsg(e.message); }
 }
 
 async function revokeAll(ports) {
   if (!confirm('Cabut semua akses ke port ' + ports.join(', ') + '?')) return;
-  setMsg('');
+  const seq = startAction();
   // Lanjutkan semua port walau ada yang gagal, lalu laporkan mana yang berhasil dan mana yang gagal.
   const res = await Promise.allSettled(ports.map((port) => api('POST', '/api/ports/' + port + '/revoke-all', {})));
   const okPorts = ports.filter((_, i) => res[i].status === 'fulfilled');
@@ -224,11 +248,9 @@ async function revokeAll(ports) {
     : 'Akses ke port ' + okPorts.join(', ') + ' dicabut.';
   setMsg(msg); // tampil segera (tidak menunggu refresh yang bisa menggantung)
   // Refresh yang sedang jalan bisa menimpa pesan dengan galat poll atau memuat data sebelum pencabutan:
-  // tunggu yang berjalan (dengan batas waktu), refresh sekali lagi, lalu tulis ulang pesannya.
-  const within = (p) => Promise.race([p, new Promise((resolve) => setTimeout(resolve, REFRESH_WAIT_MS))]);
-  await within(refresh());
-  await within(refresh());
-  setMsg(msg);
+  // tunggu yang berjalan, refresh baru, lalu tulis ulang pesannya (kecuali pemilik sudah memulai aksi lain).
+  await refreshFresh();
+  if (seq === actionSeq) setMsg(msg);
 }
 
 // ---- dialog bagikan ----
@@ -250,7 +272,7 @@ $('share-create').addEventListener('click', async () => {
     $('share-url').value = res.url;
     $('share-result').hidden = false;
     $('share-create').hidden = true;
-    refresh();
+    refreshFresh();
   } catch (e) { setMsg(e.message); $('share-dialog').close(); }
 });
 
@@ -350,7 +372,7 @@ async function customSubmit(method, path, body) {
   try {
     await api(method, path, Object.assign({}, body, { password: pw }));
     resetCustomForm();
-    await refresh();
+    await refreshFresh();
     renderCustomList();
   } catch (e) {
     $('custom-msg').textContent = e.message;
@@ -370,7 +392,7 @@ $('custom-dialog').addEventListener('close', () => { $('custom-password').value 
 // ---- login / logout ----
 $('login-form').addEventListener('submit', async (ev) => {
   ev.preventDefault();
-  setMsg('');
+  startAction();
   try {
     await api('POST', '/api/login', { password: $('password').value, totp: $('totp').value });
     $('password').value = '';

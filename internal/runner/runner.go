@@ -297,7 +297,7 @@ func (r *Runner) noteListens(project string, p *proc, ports []int) {
 		return
 	}
 	due := false
-	if now.Before(p.retryUntil) { // DB baru gagal: tunda
+	if now.Before(p.retryUntil) { // DB baru gagal (atau penulisan sedang berjalan): tunda
 		p.notedMu.Unlock()
 		return
 	}
@@ -307,29 +307,31 @@ func (r *Runner) noteListens(project string, p *proc, ports []int) {
 			break
 		}
 	}
-	p.notedMu.Unlock()
 	if !due {
+		p.notedMu.Unlock()
 		return
 	}
+	// Pasang jeda SEBELUM menulis (di bawah kunci yang sama dengan pemeriksaan): poll lain yang bersamaan
+	// langsung melihatnya dan tidak ikut mencoba. Hanya batch yang sukses seluruhnya menghapusnya.
+	p.retryUntil = now.Add(listenRetry)
+	if p.noted == nil {
+		p.noted = map[int]time.Time{}
+	}
+	p.notedMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), listenStoreLimit)
 	defer cancel()
 	for _, port := range ports {
-		err := r.ports.AddListenPort(ctx, project, port)
+		if err := r.ports.AddListenPort(ctx, project, port); err != nil {
+			slog.Warn("gagal mencatat port listen", "project", project, "port", port, "err", err)
+			return
+		}
 		p.notedMu.Lock()
-		if p.noted == nil {
-			p.noted = map[int]time.Time{}
-		}
-		if err == nil {
-			p.noted[port] = now.Add(listenRefresh)
-			p.retryUntil = time.Time{}
-			p.notedMu.Unlock()
-			continue
-		}
-		p.retryUntil = now.Add(listenRetry)
+		p.noted[port] = now.Add(listenRefresh)
 		p.notedMu.Unlock()
-		slog.Warn("gagal mencatat port listen", "project", project, "port", port, "err", err)
-		return
 	}
+	p.notedMu.Lock()
+	p.retryUntil = time.Time{}
+	p.notedMu.Unlock()
 }
 
 // listeningPorts: semua port yang sedang listen di alamat mana pun.
@@ -445,8 +447,14 @@ func (r *Runner) Start(ctx context.Context, project, dir string, argv []string, 
 			return fmt.Errorf("jalankan %q: %w", command, err)
 		}
 	}
-	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
-		return fmt.Errorf("jalankan %q: folder project tidak bisa dipakai: %s", command, dir)
+	// Galat asli (izin, tidak ada, dst.) ikut dibungkus (%w) supaya tercatat di journal lewat slog.Error di
+	// pemanggil; klien hanya menerima pesan umum.
+	fi, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("jalankan %q: folder project tidak bisa dipakai: %w", command, err)
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("jalankan %q: %s bukan folder", command, dir)
 	}
 
 	// Lepas penguras proses lama LEBIH DULU, sebelum proses baru lahir (proses lama pasti sudah finished di

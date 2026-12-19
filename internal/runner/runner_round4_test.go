@@ -320,8 +320,15 @@ func TestFailedStartKeepsDetachedWriterAlive(t *testing.T) {
 		return n
 	}
 	for name, start := range map[string]func() error{
-		"binary tak ada": func() error { return r.Start(ctx(), "p", t.TempDir(), []string{"/tidak/ada/binary-ini"}, "", "") },
-		"folder hilang":  func() error { return r.Start(ctx(), "p", "/tidak/ada/folder-ini", nil, "echo x", "") },
+		"path absolut tak ada":     func() error { return r.Start(ctx(), "p", t.TempDir(), []string{"/tidak/ada/binary-ini"}, "", "") },
+		"nama tanpa slash tak ada": func() error { return r.Start(ctx(), "p", t.TempDir(), []string{"perintah-tidak-ada-xyz"}, "", "") },
+		"path relatif tak ada":     func() error { return r.Start(ctx(), "p", t.TempDir(), []string{"bin/tidak-ada"}, "", "") },
+		"folder hilang":            func() error { return r.Start(ctx(), "p", "/tidak/ada/folder-ini", nil, "echo x", "") },
+		"dir berupa berkas": func() error {
+			f := filepath.Join(t.TempDir(), "berkas")
+			os.WriteFile(f, nil, 0o644)
+			return r.Start(ctx(), "p", f, nil, "echo x", "")
+		},
 	} {
 		if err := start(); err == nil {
 			t.Fatalf("%s: Start harus gagal", name)
@@ -394,5 +401,67 @@ func TestStartRightAfterStopDoesNotMixLog(t *testing.T) {
 	})
 	if _, bad := hasLine(r.Log("p"), func(s string) bool { return s == "partialnew" }); bad {
 		t.Fatalf("baris log bercampur: %v", r.Log("p"))
+	}
+}
+
+// Putaran 8 (M6): path relatif berslash yang ADA dan executable di folder project tetap bisa dijalankan
+// (mis. `bin/rails server` di project Rails): pemeriksaan sebelum closeLog tidak boleh menolaknya.
+func TestStartRelativeSlashBinaryInProjectDirWorks(t *testing.T) {
+	r, _, _ := newTest(t, 4)
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bin", "x"), []byte("#!/bin/sh\necho jalan-dari-bin; sleep 30\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Start(ctx(), "p", dir, []string{"bin/x", "server"}, "", ""); err != nil {
+		t.Fatalf("bin/x di folder project harus jalan: %v", err)
+	}
+	waitFor(t, "log dari bin/x", func() bool {
+		_, ok := hasLine(r.Log("p"), func(s string) bool { return s == "jalan-dari-bin" })
+		return ok
+	})
+}
+
+// Putaran 8 (M5): dua poll bersamaan saat DB macet menghasilkan SATU percobaan tulis: jeda dipasang sebelum
+// penulisan, jadi poll yang datang selagi penulisan pertama berjalan tidak ikut mencoba.
+func TestConcurrentPollsDuringDBFailureWriteOnce(t *testing.T) {
+	r, fs, fp := newTest(t, 4)
+	if err := r.Start(ctx(), "p", t.TempDir(), nil, "sleep 30", ""); err != nil {
+		t.Fatal(err)
+	}
+	pid := r.Status(ctx(), "p").PID
+	fs.set(discover.Listener{Port: tMin + 96, Addr: "127.0.0.1", PID: pid})
+
+	entered := make(chan struct{}, 4)
+	release := make(chan struct{})
+	fp.mu.Lock()
+	fp.listenErr = fmt.Errorf("db macet")
+	fp.addHook = func() {
+		entered <- struct{}{}
+		select { // batas waktu: bila jeda tidak terpasang, poll kedua tidak membuat tes menggantung
+		case <-release:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	fp.mu.Unlock()
+
+	first := make(chan struct{})
+	go func() { r.Status(ctx(), "p"); close(first) }()
+	<-entered            // penulisan pertama sedang berjalan (tertahan)
+	r.Status(ctx(), "p") // poll kedua bersamaan: harus lewat tanpa menulis
+	close(release)
+	<-first
+	fp.mu.Lock()
+	calls := fp.addCalls
+	fp.mu.Unlock()
+	if calls != 1 {
+		t.Fatalf("dua poll bersamaan saat DB macet: %d percobaan tulis, mau 1", calls)
+	}
+	select {
+	case <-entered:
+		t.Fatal("ada percobaan tulis kedua")
+	default:
 	}
 }
